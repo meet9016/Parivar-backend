@@ -8,7 +8,22 @@ const roleSchema = new mongoose.Schema({
     required: [true, 'Role name is required'],
     trim: true
   },
-
+  role_type: {
+    type: String,
+    enum: ['general', 'trust'],
+    default: 'general',
+    index: true
+  },
+  is_trust_role: {
+    type: Boolean,
+    default: false,
+    index: true
+  },
+  description: {
+    type: String,
+    default: '',
+    trim: true
+  },
   permissions: {
     type: [String],
     default: [],

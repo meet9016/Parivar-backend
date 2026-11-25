@@ -12,7 +12,11 @@ const sanitizePermissions = (permissions = []) => {
 
 const formatRole = (role) => ({
   id: String(role._id),
+  _id: String(role._id),
   name: role.name,
+  description: role.description || '',
+  role_type: role.role_type || (role.is_trust_role ? 'trust' : 'general'),
+  is_trust_role: Boolean(role.role_type === 'trust' || role.is_trust_role),
   permissions: role.permissions || [],
   permission_count: role.permissions?.length || 0,
   status: role.status ?? 1
@@ -35,9 +39,27 @@ const getPermissionOptions = async (req, res) => {
 
 const getRoles = async (req, res) => {
   try {
+    const baseQuery = {};
+    if (req.query.role_type) {
+      if (req.query.role_type === 'trust') {
+        baseQuery.$or = [{ role_type: 'trust' }, { is_trust_role: true }];
+      } else if (req.query.role_type === 'general') {
+        baseQuery.$or = [
+          { role_type: 'general' },
+          { role_type: { $exists: false } },
+          { role_type: null },
+          { role_type: '' }
+        ];
+        baseQuery.is_trust_role = { $ne: true };
+      } else {
+        baseQuery.role_type = req.query.role_type;
+      }
+    }
+
     const { data, pagination } = await queryHelper(Role, req.query, {
-      searchFields: ['name', 'permissions'],
+      searchFields: ['name', 'description', 'permissions'],
       filterFields: ['name', 'status'],
+      baseQuery,
       defaultSort: { name: 1 }
     });
     return apiResponse(res, 200, 'Roles retrieved successfully', data.map(formatRole), pagination);
@@ -49,7 +71,7 @@ const getRoles = async (req, res) => {
 const saveRole = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name,  permissions, status } = req.body;
+    const { name, description, permissions, status, role_type, is_trust_role } = req.body;
 
     const existing = id && mongoose.isValidObjectId(id) ? await Role.findById(id) : null;
     if (id && !existing) {
@@ -67,8 +89,13 @@ const saveRole = async (req, res) => {
       cleanPermissions = cleanPermissions.filter(p => !p.startsWith('committee.') && !p.startsWith('roles.'));
     }
 
+    const targetRoleType = role_type || (is_trust_role ? 'trust' : (existing?.role_type || 'general'));
+
     const payload = {
       name: roleName,
+      description: description !== undefined ? String(description).trim() : (existing ? existing.description : ''),
+      role_type: targetRoleType,
+      is_trust_role: targetRoleType === 'trust',
       permissions: cleanPermissions,
       status: status !== undefined ? Number(status) : (existing ? existing.status : 1)
     };

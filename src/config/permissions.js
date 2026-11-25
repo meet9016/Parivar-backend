@@ -20,6 +20,7 @@ const PERMISSION_MODULES = [
   { key: 'gallery', label: 'Gallery' },
   { key: 'donations', label: 'Donations' },
   { key: 'expenses', label: 'Expenses' },
+  { key: 'trust', label: 'Trust & Organization (સંગઠન)' },
   { key: 'masters', label: 'Masters' },
   { key: 'birthday', label: 'Birthdays' },
   { key: 'job-vacancy', label: 'Job Vacancies' },
