@@ -26,6 +26,12 @@ router.post('/group', parseForm, chatController.createGroup);
 // Messages: Get & Send
 router.get('/:conversationId/messages', chatController.getMessages);
 router.post('/:conversationId/messages', parseForm, chatController.sendMessage);
+router.post('/:conversationId/messages/:messageId/reply', parseForm, chatController.replyMessage);
+router.post('/:conversationId/reply', parseForm, chatController.replyMessage);
+router.post('/messages/:messageId/reply', parseForm, chatController.replyMessage);
+router.delete('/:conversationId/messages/:messageId', parseForm, chatController.deleteMessage);
+router.delete('/:conversationId/messages', parseForm, chatController.deleteMessage);
+router.delete('/messages/:messageId', parseForm, chatController.deleteMessage);
 
 // Group Members
 router.get('/:conversationId/members', chatController.getGroupMembers);

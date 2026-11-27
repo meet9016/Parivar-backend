@@ -107,6 +107,7 @@ module.exports = {
       socket.on('send_message', async (data, callback) => {
         try {
           const { conversationId, message = '', messageType = 'text', attachments = [] } = data || {};
+          const replyToId = data?.replyTo || data?.replyToMessageId || data?.reply_to || data?.reply_to_message_id;
 
           const hasText = Boolean(message && String(message).trim());
           const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
@@ -120,6 +121,14 @@ module.exports = {
 
           const userObj = mongoose.isValidObjectId(userId) ? new mongoose.Types.ObjectId(userId) : userId;
 
+          let validReplyTo = null;
+          if (replyToId && mongoose.isValidObjectId(replyToId)) {
+            const origMsg = await Message.findOne({ _id: replyToId, conversationId }).lean();
+            if (origMsg) {
+              validReplyTo = origMsg._id;
+            }
+          }
+
           // Save message to database
           const newMessage = await Message.create({
             conversationId,
@@ -127,6 +136,7 @@ module.exports = {
             message: hasText ? String(message).trim() : '',
             messageType: messageType || (hasAttachments ? 'image' : 'text'),
             attachments: hasAttachments ? attachments : [],
+            replyTo: validReplyTo,
             deliveredTo: [],
             readBy: [{ userId: userObj, readAt: new Date() }]
           });
@@ -140,6 +150,14 @@ module.exports = {
           // Populate sender info
           let populatedMessage = await Message.findById(newMessage._id)
             .populate('senderId', 'first_name last_name image profile_image number')
+            .populate({
+              path: 'replyTo',
+              select: '_id message messageType attachments senderId createdAt isDeleted',
+              populate: {
+                path: 'senderId',
+                select: 'first_name last_name number image profile_image'
+              }
+            })
             .lean();
 
           if (!populatedMessage.senderId) {
@@ -149,6 +167,12 @@ module.exports = {
             } else {
               populatedMessage.senderId = { _id: userId, first_name: 'Member', last_name: '' };
             }
+          }
+
+          if (populatedMessage.replyTo && populatedMessage.replyTo.senderId && !populatedMessage.replyTo.senderId.first_name) {
+            const rId = String(populatedMessage.replyTo.senderId._id || populatedMessage.replyTo.senderId);
+            const rcm = await CommitteeMember.findById(rId).select('first_name last_name image profile_image number designation').lean();
+            if (rcm) populatedMessage.replyTo.senderId = rcm;
           }
 
           if (data?.clientTempId) {
@@ -285,6 +309,98 @@ module.exports = {
           });
         } catch (err) {
           console.error('Error marking messages as read:', err);
+        }
+      });
+
+      // Delete message socket event
+      socket.on('delete_message', async ({ messageId, conversationId, deleteForEveryone, type } = {}, callback) => {
+        try {
+          if (!messageId) {
+            if (typeof callback === 'function') callback({ success: false, error: 'Message ID is required' });
+            return;
+          }
+          const isForEveryone = Boolean(
+            deleteForEveryone === true || 
+            deleteForEveryone === 'true' || 
+            type === 'for_everyone'
+          );
+
+          const message = await Message.findById(messageId);
+          if (!message) {
+            if (typeof callback === 'function') callback({ success: false, error: 'Message not found' });
+            return;
+          }
+
+          const convId = conversationId || message.conversationId;
+          const userMatches = linkedIds.map(id => mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : id);
+
+          if (isForEveryone) {
+            if (!linkedIds.includes(String(message.senderId))) {
+              if (typeof callback === 'function') callback({ success: false, error: 'You can only delete your own messages for everyone' });
+              return;
+            }
+            message.isDeleted = true;
+            message.deletedForEveryone = true;
+            message.deletedAt = new Date();
+            message.message = '';
+            message.attachments = [];
+            await message.save();
+
+            const previousMessage = await Message.findOne({
+              conversationId: convId,
+              _id: { $ne: message._id },
+              isDeleted: { $ne: true }
+            }).sort({ createdAt: -1 });
+
+            await Conversation.findByIdAndUpdate(convId, {
+              lastMessage: previousMessage ? previousMessage._id : null,
+              lastMessageAt: previousMessage ? previousMessage.createdAt : null
+            });
+
+            _io.to(`conv_${convId}`).emit('message_deleted', {
+              messageId: String(message._id),
+              conversationId: String(convId),
+              deleteForEveryone: true,
+              deletedBy: userId
+            });
+
+            const members = await ConversationMember.find({ conversationId: convId, isActive: true }).select('userId').lean();
+            members.forEach(m => {
+              _io.to(`user_${String(m.userId)}`).emit('message_deleted', {
+                messageId: String(message._id),
+                conversationId: String(convId),
+                deleteForEveryone: true,
+                deletedBy: userId
+              });
+              if (previousMessage) {
+                _io.to(`user_${String(m.userId)}`).emit('conversation_updated', {
+                  conversationId: String(convId),
+                  lastMessage: previousMessage,
+                  lastMessageAt: previousMessage.createdAt
+                });
+              }
+            });
+          } else {
+            await Message.findByIdAndUpdate(message._id, {
+              $addToSet: { deletedFor: { $each: userMatches } }
+            });
+
+            linkedIds.forEach(id => {
+              _io.to(`user_${id}`).emit('message_deleted', {
+                messageId: String(message._id),
+                conversationId: String(convId),
+                deleteForEveryone: false,
+                deletedBy: userId
+              });
+            });
+          }
+
+          if (typeof callback === 'function') {
+            callback({ success: true, messageId: String(message._id) });
+          }
+        } catch (err) {
+          console.error('Error handling delete_message event:', err);
+          if (typeof callback === 'function') callback({ success: false, error: err.message });
         }
       });
 

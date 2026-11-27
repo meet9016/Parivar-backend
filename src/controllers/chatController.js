@@ -194,9 +194,9 @@ exports.getConversations = async (req, res) => {
     const { allIds: myIds } = await getLinkedUserIds(userId);
     const myIdObjs = myIds.map(id => mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : id);
 
-    const memberships = await ConversationMember.find({ 
-      userId: { $in: myIdObjs }, 
-      isActive: true 
+    const memberships = await ConversationMember.find({
+      userId: { $in: myIdObjs },
+      isActive: true
     })
       .populate({
         path: 'conversationId',
@@ -225,7 +225,9 @@ exports.getConversations = async (req, res) => {
       const unreadCount = await Message.countDocuments({
         conversationId: conv._id,
         senderId: { $nin: myIdObjs },
-        'readBy.userId': { $nin: myIdObjs }
+        'readBy.userId': { $nin: myIdObjs },
+        isDeleted: { $ne: true },
+        deletedFor: { $nin: myIdObjs }
       });
 
       let otherUser = null;
@@ -251,11 +253,27 @@ exports.getConversations = async (req, res) => {
 
       let lastMessage = conv.lastMessage;
       let lastMessageAt = conv.lastMessageAt || conv.updatedAt || conv.createdAt;
-      if (lastMessage && lastMessage.createdAt && new Date(lastMessage.createdAt) < thirtyDaysAgo) {
-        lastMessage = null;
-      }
-      if (lastMessageAt && new Date(lastMessageAt) < thirtyDaysAgo) {
-        lastMessageAt = null;
+
+      const isLastMessageDeleted = lastMessage && (
+        lastMessage.isDeleted ||
+        (Array.isArray(lastMessage.deletedFor) && lastMessage.deletedFor.some(id => (myIds || []).map(String).includes(String(id))))
+      );
+
+      if (isLastMessageDeleted) {
+        lastMessage = await Message.findOne({
+          conversationId: conv._id,
+          createdAt: { $gte: thirtyDaysAgo },
+          isDeleted: { $ne: true },
+          deletedFor: { $nin: myIdObjs }
+        }).sort({ createdAt: -1 }).lean();
+        lastMessageAt = lastMessage ? (lastMessage.createdAt || conv.createdAt) : null;
+      } else {
+        if (lastMessage && lastMessage.createdAt && new Date(lastMessage.createdAt) < thirtyDaysAgo) {
+          lastMessage = null;
+        }
+        if (lastMessageAt && new Date(lastMessageAt) < thirtyDaysAgo) {
+          lastMessageAt = null;
+        }
       }
 
       return {
@@ -301,20 +319,37 @@ exports.getMessages = async (req, res) => {
     const limit = parseInt(req.query.limit) || 50;
     const skip = (page - 1) * limit;
 
+    const userId = getReqUserId(req);
+    const { allIds: myIds } = await getLinkedUserIds(userId);
+    const myIdObjs = (myIds || []).map(id => mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : id);
+
     const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const messageFilter = {
       conversationId,
-      createdAt: { $gte: thirtyDaysAgo }
+      createdAt: { $gte: thirtyDaysAgo },
+      isDeleted: { $ne: true },
+      deletedFor: { $nin: myIdObjs }
     };
 
     const rawMessages = await Message.find(messageFilter)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
+      .populate({
+        path: 'replyTo',
+        select: '_id message messageType attachments senderId createdAt isDeleted',
+        populate: {
+          path: 'senderId',
+          select: 'first_name last_name number image profile_image'
+        }
+      })
       .lean();
 
-    // Collect all sender IDs
-    const senderIds = [...new Set(rawMessages.map(m => String(m.senderId)).filter(Boolean))];
+    // Collect all sender IDs (including from replyTo)
+    const senderIds = [...new Set([
+      ...rawMessages.map(m => String(m.senderId)).filter(Boolean),
+      ...rawMessages.map(m => m.replyTo && m.replyTo.senderId ? String(m.replyTo.senderId._id || m.replyTo.senderId) : null).filter(Boolean)
+    ])];
 
     // Look up senders in both User and CommitteeMember collections
     const users = await User.find({ _id: { $in: senderIds } })
@@ -331,9 +366,21 @@ exports.getMessages = async (req, res) => {
     const messages = rawMessages.map(m => {
       const sId = String(m.senderId);
       const sender = senderMap.get(sId) || { _id: sId, first_name: 'Member', last_name: '' };
+
+      let replyToObj = m.replyTo || null;
+      if (replyToObj) {
+        const rSenderId = String(replyToObj.senderId?._id || replyToObj.senderId || '');
+        const rSender = senderMap.get(rSenderId) || replyToObj.senderId || { _id: rSenderId, first_name: 'Member', last_name: '' };
+        replyToObj = {
+          ...replyToObj,
+          senderId: rSender
+        };
+      }
+
       return {
         ...m,
-        senderId: sender
+        senderId: sender,
+        replyTo: replyToObj
       };
     });
 
@@ -358,6 +405,7 @@ exports.sendMessage = async (req, res) => {
   try {
     const { conversationId } = req.params;
     const { message = '', messageType = 'text', attachments = [] } = req.body;
+    const replyToId = req.body?.replyTo || req.body?.replyToMessageId || req.body?.reply_to || req.body?.reply_to_message_id;
     const userId = getReqUserId(req);
 
     const hasText = Boolean(message && String(message).trim());
@@ -371,12 +419,21 @@ exports.sendMessage = async (req, res) => {
     const myIdStrings = myIds.map(String);
     const userObj = mongoose.isValidObjectId(myPrimaryId) ? new mongoose.Types.ObjectId(myPrimaryId) : myPrimaryId;
 
+    let validReplyTo = null;
+    if (replyToId && mongoose.isValidObjectId(replyToId)) {
+      const origMsg = await Message.findOne({ _id: replyToId, conversationId }).lean();
+      if (origMsg) {
+        validReplyTo = origMsg._id;
+      }
+    }
+
     const newMessage = await Message.create({
       conversationId,
       senderId: userObj,
       message: hasText ? String(message).trim() : '',
       messageType: messageType || (hasAttachments ? 'image' : 'text'),
       attachments: hasAttachments ? attachments : [],
+      replyTo: validReplyTo,
       deliveredTo: [],
       readBy: [{ userId: userObj, readAt: new Date() }]
     });
@@ -386,7 +443,16 @@ exports.sendMessage = async (req, res) => {
       lastMessageAt: new Date()
     });
 
-    let populatedMessage = await Message.findById(newMessage._id).lean();
+    let populatedMessage = await Message.findById(newMessage._id)
+      .populate({
+        path: 'replyTo',
+        select: '_id message messageType attachments senderId createdAt isDeleted',
+        populate: {
+          path: 'senderId',
+          select: 'first_name last_name number image profile_image'
+        }
+      })
+      .lean();
 
     // Populate sender info from User or CommitteeMember
     let sender = await CommitteeMember.findById(userId).select('first_name last_name number image profile_image designation').lean();
@@ -394,6 +460,17 @@ exports.sendMessage = async (req, res) => {
       sender = await User.findById(userId).select('first_name last_name number image profile_image').lean();
     }
     populatedMessage.senderId = sender || { _id: userId, first_name: 'Member', last_name: '' };
+
+    if (populatedMessage.replyTo && populatedMessage.replyTo.senderId) {
+      const origSenderId = String(populatedMessage.replyTo.senderId._id || populatedMessage.replyTo.senderId);
+      if (!populatedMessage.replyTo.senderId.first_name) {
+        let origSender = await CommitteeMember.findById(origSenderId).select('first_name last_name number image profile_image designation').lean();
+        if (!origSender) {
+          origSender = await User.findById(origSenderId).select('first_name last_name number image profile_image').lean();
+        }
+        populatedMessage.replyTo.senderId = origSender || { _id: origSenderId, first_name: 'Member', last_name: '' };
+      }
+    }
 
     // Broadcast via Socket.IO
     try {
@@ -413,9 +490,126 @@ exports.sendMessage = async (req, res) => {
           io.to(`user_${mId}`).emit('unread_count_updated', { conversationId, senderId: userId });
         }
       });
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 201, 'Message sent successfully', populatedMessage);
+  } catch (err) {
+    return apiResponse(res, 500, err.message);
+  }
+};
+
+// Reply to message via dedicated REST API endpoint
+exports.replyMessage = async (req, res) => {
+  try {
+    const conversationIdParam = req.params.conversationId || req.body?.conversationId || req.query?.conversationId;
+    const replyToId = req.params.messageId || req.body?.replyTo || req.body?.replyToMessageId || req.body?.reply_to || req.body?.reply_to_message_id || req.body?.messageId;
+    const { message = '', messageType = 'text', attachments = [] } = req.body;
+    const userId = getReqUserId(req);
+
+    if (!replyToId) {
+      return apiResponse(res, 400, 'Original message ID to reply to is required');
+    }
+
+    const hasText = Boolean(message && String(message).trim());
+    const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+
+    if (!hasText && !hasAttachments) {
+      return apiResponse(res, 400, 'Message content or attachment is required');
+    }
+
+    // Check if original message exists
+    const originalMessage = await Message.findById(replyToId).lean();
+    if (!originalMessage) {
+      return apiResponse(res, 404, 'Message to reply to not found');
+    }
+
+    const convId = conversationIdParam || originalMessage.conversationId;
+    if (conversationIdParam && String(originalMessage.conversationId) !== String(conversationIdParam)) {
+      return apiResponse(res, 400, 'Replied message does not belong to this conversation');
+    }
+
+    const { allIds: myIds, primaryId: myPrimaryId } = await getLinkedUserIds(userId);
+    const myIdStrings = myIds.map(String);
+    const userObj = mongoose.isValidObjectId(myPrimaryId) ? new mongoose.Types.ObjectId(myPrimaryId) : myPrimaryId;
+
+    // Verify user is a member of the conversation
+    const myMembership = await ConversationMember.findOne({
+      conversationId: convId,
+      userId: { $in: myIds },
+      isActive: true
+    }).lean();
+
+    if (!myMembership) {
+      return apiResponse(res, 403, 'You are not a participant in this conversation');
+    }
+
+    const newMessage = await Message.create({
+      conversationId: convId,
+      senderId: userObj,
+      message: hasText ? String(message).trim() : '',
+      messageType: messageType || (hasAttachments ? 'image' : 'text'),
+      attachments: hasAttachments ? attachments : [],
+      replyTo: originalMessage._id,
+      deliveredTo: [],
+      readBy: [{ userId: userObj, readAt: new Date() }]
+    });
+
+    await Conversation.findByIdAndUpdate(convId, {
+      lastMessage: newMessage._id,
+      lastMessageAt: new Date()
+    });
+
+    let populatedMessage = await Message.findById(newMessage._id)
+      .populate({
+        path: 'replyTo',
+        select: '_id message messageType attachments senderId createdAt isDeleted',
+        populate: {
+          path: 'senderId',
+          select: 'first_name last_name number image profile_image'
+        }
+      })
+      .lean();
+
+    // Populate sender info from User or CommitteeMember
+    let sender = await CommitteeMember.findById(userId).select('first_name last_name number image profile_image designation').lean();
+    if (!sender) {
+      sender = await User.findById(userId).select('first_name last_name number image profile_image').lean();
+    }
+    populatedMessage.senderId = sender || { _id: userId, first_name: 'Member', last_name: '' };
+
+    // Format replyTo sender info
+    if (populatedMessage.replyTo && populatedMessage.replyTo.senderId) {
+      const origSenderId = String(populatedMessage.replyTo.senderId._id || populatedMessage.replyTo.senderId);
+      if (!populatedMessage.replyTo.senderId.first_name) {
+        let origSender = await CommitteeMember.findById(origSenderId).select('first_name last_name number image profile_image designation').lean();
+        if (!origSender) {
+          origSender = await User.findById(origSenderId).select('first_name last_name number image profile_image').lean();
+        }
+        populatedMessage.replyTo.senderId = origSender || { _id: origSenderId, first_name: 'Member', last_name: '' };
+      }
+    }
+
+    // Broadcast via Socket.IO
+    try {
+      const io = socketManager.getIO();
+
+      const members = await ConversationMember.find({ conversationId: convId, isActive: true }).select('userId').lean();
+      members.forEach(m => {
+        const mId = String(m.userId);
+        if (!myIdStrings.includes(mId)) {
+          io.to(`user_${mId}`).emit('receive_message', populatedMessage);
+          io.to(`user_${mId}`).emit('conversation_updated', {
+            conversationId: convId,
+            lastMessage: populatedMessage,
+            lastMessageAt: populatedMessage.createdAt,
+            senderId: userId
+          });
+          io.to(`user_${mId}`).emit('unread_count_updated', { conversationId: convId, senderId: userId });
+        }
+      });
+    } catch (_) { }
+
+    return apiResponse(res, 201, 'Reply message sent successfully', populatedMessage);
   } catch (err) {
     return apiResponse(res, 500, err.message);
   }
@@ -470,7 +664,7 @@ exports.createGroup = async (req, res) => {
           lastMessageAt: newGroup.createdAt
         });
       }
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 201, 'Group created successfully', newGroup);
   } catch (err) {
@@ -563,7 +757,7 @@ exports.addMembers = async (req, res) => {
     try {
       const io = socketManager.getIO();
       _io.to(`conv_${conversationId}`).emit('group_members_updated', { conversationId });
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 200, 'Members added successfully');
   } catch (err) {
@@ -600,7 +794,7 @@ exports.removeMember = async (req, res) => {
       targetIds.forEach(id => {
         io.to(`user_${String(id)}`).emit('removed_from_group', { conversationId });
       });
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 200, 'Member removed successfully');
   } catch (err) {
@@ -622,7 +816,7 @@ exports.leaveGroup = async (req, res) => {
     try {
       const io = socketManager.getIO();
       _io.to(`conv_${conversationId}`).emit('group_members_updated', { conversationId });
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 200, 'Left group successfully');
   } catch (err) {
@@ -657,7 +851,7 @@ exports.updateGroup = async (req, res) => {
     try {
       const io = socketManager.getIO();
       _io.to(`conv_${conversationId}`).emit('group_updated', { conversationId, updated });
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 200, 'Group updated successfully', updated);
   } catch (err) {
@@ -688,7 +882,7 @@ exports.markMessagesRead = async (req, res) => {
       myIds.forEach(id => {
         socketManager.getIO().to(`user_${id}`).emit('unread_count_updated', { conversationId });
       });
-    } catch (_) {}
+    } catch (_) { }
 
     return apiResponse(res, 200, 'Messages marked as read');
   } catch (err) {
@@ -713,10 +907,151 @@ exports.getUnreadCount = async (req, res) => {
     const totalUnread = await Message.countDocuments({
       conversationId: { $in: convIds },
       senderId: { $nin: myIdObjs },
-      'readBy.userId': { $nin: myIdObjs }
+      'readBy.userId': { $nin: myIdObjs },
+      isDeleted: { $ne: true },
+      deletedFor: { $nin: myIdObjs }
     });
 
     return apiResponse(res, 200, 'Unread count fetched', { totalUnread });
+  } catch (err) {
+    return apiResponse(res, 500, err.message);
+  }
+};
+
+// Delete Message (supports delete for me and delete for everyone)
+exports.deleteMessage = async (req, res) => {
+  try {
+    const messageId = req.params.messageId || req.body?.messageId || req.query?.messageId;
+    const conversationIdParam = req.params.conversationId || req.body?.conversationId || req.query?.conversationId;
+
+    if (!messageId) {
+      return apiResponse(res, 400, 'Message ID is required');
+    }
+
+    const userId = getReqUserId(req);
+    const { allIds: myIds } = await getLinkedUserIds(userId);
+    const myIdStrings = (myIds || []).map(String);
+    const myIdObjs = (myIds || []).map(id => mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id) : id);
+
+    const message = await Message.findById(messageId);
+    if (!message) {
+      return apiResponse(res, 404, 'Message not found');
+    }
+
+    const convId = message.conversationId;
+    if (conversationIdParam && String(convId) !== String(conversationIdParam)) {
+      return apiResponse(res, 400, 'Message does not belong to the specified conversation');
+    }
+
+    // Verify requester is an active member of this conversation
+    const myMembership = await ConversationMember.findOne({
+      conversationId: convId,
+      userId: { $in: myIdObjs },
+      isActive: true
+    }).lean();
+
+    if (!myMembership) {
+      return apiResponse(res, 403, 'You are not a participant in this conversation');
+    }
+
+    const deleteForEveryone = Boolean(
+      req.body?.deleteForEveryone === true ||
+      req.body?.deleteForEveryone === 'true' ||
+      req.body?.delete_for_everyone === true ||
+      req.body?.delete_for_everyone === 'true' ||
+      req.body?.type === 'for_everyone' ||
+      req.query?.deleteForEveryone === true ||
+      req.query?.deleteForEveryone === 'true' ||
+      req.query?.delete_for_everyone === true ||
+      req.query?.delete_for_everyone === 'true' ||
+      req.query?.type === 'for_everyone'
+    );
+
+    if (deleteForEveryone) {
+      const isSender = myIdStrings.includes(String(message.senderId));
+      const isAdmin = myMembership.role === 'admin';
+
+      if (!isSender && !isAdmin) {
+        return apiResponse(res, 403, 'You can only delete your own messages for everyone');
+      }
+
+      message.isDeleted = true;
+      message.deletedForEveryone = true;
+      message.deletedAt = new Date();
+      message.message = '';
+      message.attachments = [];
+      await message.save();
+
+      // Check if conversation lastMessage was this message, update if needed
+      const conversation = await Conversation.findById(convId);
+      let newLastMessage = null;
+      if (conversation && String(conversation.lastMessage) === String(message._id)) {
+        newLastMessage = await Message.findOne({
+          conversationId: convId,
+          _id: { $ne: message._id },
+          isDeleted: { $ne: true }
+        }).sort({ createdAt: -1 });
+
+        await Conversation.findByIdAndUpdate(convId, {
+          lastMessage: newLastMessage ? newLastMessage._id : null,
+          lastMessageAt: newLastMessage ? newLastMessage.createdAt : conversation.createdAt
+        });
+      }
+
+      // Socket broadcast
+      try {
+        const io = socketManager.getIO();
+        const convIdStr = String(convId);
+        const msgIdStr = String(message._id);
+
+        io.to(`conv_${convIdStr}`).emit('message_deleted', {
+          messageId: msgIdStr,
+          conversationId: convIdStr,
+          deleteForEveryone: true,
+          deletedBy: userId
+        });
+
+        const members = await ConversationMember.find({ conversationId: convId, isActive: true }).select('userId').lean();
+        members.forEach(m => {
+          io.to(`user_${String(m.userId)}`).emit('message_deleted', {
+            messageId: msgIdStr,
+            conversationId: convIdStr,
+            deleteForEveryone: true,
+            deletedBy: userId
+          });
+          if (newLastMessage !== null) {
+            io.to(`user_${String(m.userId)}`).emit('conversation_updated', {
+              conversationId: convIdStr,
+              lastMessage: newLastMessage,
+              lastMessageAt: newLastMessage ? newLastMessage.createdAt : null
+            });
+          }
+        });
+      } catch (_) { }
+    } else {
+      // Delete for me
+      await Message.findByIdAndUpdate(message._id, {
+        $addToSet: { deletedFor: { $each: myIdObjs } }
+      });
+
+      // Socket notification for other devices of the current user
+      try {
+        const io = socketManager.getIO();
+        const convIdStr = String(convId);
+        const msgIdStr = String(message._id);
+
+        myIds.forEach(id => {
+          io.to(`user_${String(id)}`).emit('message_deleted', {
+            messageId: msgIdStr,
+            conversationId: convIdStr,
+            deleteForEveryone: false,
+            deletedBy: userId
+          });
+        });
+      } catch (_) { }
+    }
+
+    return apiResponse(res, 200, 'Message deleted successfully', []);
   } catch (err) {
     return apiResponse(res, 500, err.message);
   }
