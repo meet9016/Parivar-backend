@@ -226,6 +226,10 @@ const userSchema = new mongoose.Schema({
     default: 0,
     index: true
   },
+  fcm: {
+    type: String,
+    default: ''
+  },
   fcm_token: {
     type: String,
     default: ''

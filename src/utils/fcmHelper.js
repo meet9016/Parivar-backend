@@ -71,6 +71,20 @@ const sendNotificationToTokens = async (tokens = [], title, body, imageUrl = '',
   }
 };
 
+const collectUserTokens = (users = []) => {
+  const tokenSet = new Set();
+  (users || []).forEach(u => {
+    if (u.fcm_token && String(u.fcm_token).trim()) tokenSet.add(String(u.fcm_token).trim());
+    if (u.fcm && String(u.fcm).trim()) tokenSet.add(String(u.fcm).trim());
+    if (Array.isArray(u.fcm_tokens)) {
+      u.fcm_tokens.forEach(t => {
+        if (t && String(t).trim()) tokenSet.add(String(t).trim());
+      });
+    }
+  });
+  return [...tokenSet];
+};
+
 const sendNotificationToAll = async (title, body, imageUrl = '', extraData = {}, tenantConn = null) => {
   try {
     const UserModel = (tenantConn && tenantConn.models && tenantConn.models.User) ? tenantConn.models.User : User;
@@ -78,23 +92,14 @@ const sendNotificationToAll = async (title, body, imageUrl = '', extraData = {},
       {
         $or: [
           { fcm_token: { $exists: true, $ne: '' } },
+          { fcm: { $exists: true, $ne: '' } },
           { fcm_tokens: { $exists: true, $ne: [] } }
         ]
       },
-      'fcm_token fcm_tokens'
+      'fcm_token fcm fcm_tokens'
     ).lean();
 
-    const tokenSet = new Set();
-    (users || []).forEach(u => {
-      if (u.fcm_token && String(u.fcm_token).trim()) tokenSet.add(String(u.fcm_token).trim());
-      if (Array.isArray(u.fcm_tokens)) {
-        u.fcm_tokens.forEach(t => {
-          if (t && String(t).trim()) tokenSet.add(String(t).trim());
-        });
-      }
-    });
-
-    const tokens = [...tokenSet];
+    const tokens = collectUserTokens(users);
     await sendNotificationToTokens(tokens, title, body, imageUrl, extraData);
   } catch (err) {
     console.error('[FCM Broadcast Error]:', err.message);
@@ -107,20 +112,10 @@ const sendNotificationToUsers = async (userIds = [], title, body, imageUrl = '',
     const UserModel = (tenantConn && tenantConn.models && tenantConn.models.User) ? tenantConn.models.User : User;
     const users = await UserModel.find(
       { _id: { $in: userIds } },
-      'fcm_token fcm_tokens'
+      'fcm_token fcm fcm_tokens'
     ).lean();
 
-    const tokenSet = new Set();
-    (users || []).forEach(u => {
-      if (u.fcm_token && String(u.fcm_token).trim()) tokenSet.add(String(u.fcm_token).trim());
-      if (Array.isArray(u.fcm_tokens)) {
-        u.fcm_tokens.forEach(t => {
-          if (t && String(t).trim()) tokenSet.add(String(t).trim());
-        });
-      }
-    });
-
-    const tokens = [...tokenSet];
+    const tokens = collectUserTokens(users);
     await sendNotificationToTokens(tokens, title, body, imageUrl, extraData);
   } catch (err) {
     console.error('[FCM Targeted Error]:', err.message);

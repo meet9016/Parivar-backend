@@ -50,8 +50,12 @@ const register = async (req, res) => {
       address,
       image,
       family_head_id,
-      familyHead
+      familyHead,
+      fcm,
+      fcm_token
     } = req.body;
+
+    const resolvedFcm = String(fcm ?? fcm_token ?? req.query?.fcm ?? req.query?.fcm_token ?? '').trim();
 
     if (!first_name || !number) {
       return res.status(400).json({ message: 'First name and number are required' });
@@ -118,6 +122,8 @@ const register = async (req, res) => {
       family_head: familyData.family_head,
       familyHead: familyHead === true || familyHead === 'true',
       status: familyData.status,
+      fcm: resolvedFcm,
+      fcm_token: resolvedFcm,
     });
     const Role = require('../models/roleModel');
     const defaultRole = await Role.findOne({ name: 'UserRole' });

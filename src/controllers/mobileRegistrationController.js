@@ -8,6 +8,9 @@ const State = require('../models/stateModel');
 const Country = require('../models/countryModel');
 const { apiResponse } = require('../utils/apiResponse');
 const { getUserRoleScope } = require('../utils/roleScopeHelper');
+const { sendNotificationToTokens } = require('../utils/fcmHelper');
+const Notification = require('../models/notificationModel');
+const socketManager = require('../config/socket');
 
 // Generate next unique member_id sequence for Users
 const getNextMemberId = async () => {
@@ -85,7 +88,7 @@ const SYSTEM_FIELDS = new Set([
   '_id', '__v', 'id', 'registration_id', 'request_id', 'user_id', 'number', 'phone', 'mobile',
   'is_approved', 'status', 'current_step', 'step', 'registration_step', 'registration_status',
   'approved_at', 'approved_by', 'rejection_reason', 'correction_remarks', 'fields_to_correct',
-  'member_id', 'createdAt', 'updatedAt', 'family_members', 'members'
+  'member_id', 'createdAt', 'updatedAt', 'family_members', 'members', 'fcm', 'fcm_token'
 ]);
 
 // Allowed fields per step to prevent cross-step pollution
@@ -101,6 +104,116 @@ const sanitizeVal = (val) => {
     return val.trim().replace(/^,+|,+$/g, '').trim();
   }
   return val;
+};
+
+const extractFcmToken = (data) => {
+  const raw = data?.fcm ?? data?.fcm_token;
+  if (raw === undefined || raw === null) return '';
+  return String(raw).trim();
+};
+
+const applyFcmToken = (regRequest, data) => {
+  const token = extractFcmToken(data);
+  if (token && regRequest) {
+    regRequest.fcm = token;
+  }
+};
+
+const sendRegistrationStatusNotification = async ({
+  regRequest,
+  user = null,
+  status,
+  title,
+  body,
+  reason = ''
+}) => {
+  try {
+    const s1 = (Array.isArray(regRequest?.step1) ? regRequest.step1[0] : regRequest?.step1) || {};
+    const targetUserId = user?._id || regRequest?.user_id || null;
+
+    let linkedUser = user;
+    if (!linkedUser && targetUserId) {
+      linkedUser = await User.findById(targetUserId).select('fcm fcm_token fcm_tokens').lean();
+    } else if (!linkedUser && regRequest?.number) {
+      const cleanNum = String(regRequest.number).trim().replace(/\D/g, '').slice(-10);
+      if (cleanNum) {
+        linkedUser = await User.findOne({
+          $or: [
+            { number: cleanNum },
+            { number: `+91${cleanNum}` },
+            { number: `91${cleanNum}` }
+          ]
+        }).select('_id fcm fcm_token fcm_tokens').lean();
+      }
+    }
+
+    const tokenSet = new Set();
+    const candidates = [
+      regRequest?.fcm,
+      regRequest?.fcm_token,
+      s1?.fcm,
+      s1?.fcm_token,
+      linkedUser?.fcm,
+      linkedUser?.fcm_token,
+      ...(Array.isArray(linkedUser?.fcm_tokens) ? linkedUser.fcm_tokens : [])
+    ];
+    candidates.forEach((t) => {
+      if (t && String(t).trim()) tokenSet.add(String(t).trim());
+    });
+
+    const tokens = [...tokenSet];
+    const resolvedUserId = targetUserId || linkedUser?._id || null;
+
+    let notifDoc = null;
+    if (resolvedUserId) {
+      notifDoc = await Notification.create({
+        title,
+        body,
+        image: '',
+        type: 'registration',
+        ref_id: String(regRequest?._id || ''),
+        target_type: 'specific',
+        target_users: [resolvedUserId],
+        date: new Date()
+      });
+    }
+
+    const extraData = {
+      type: 'registration',
+      registration_status: String(status || ''),
+      registration_id: String(regRequest?._id || ''),
+      ref_id: String(regRequest?._id || ''),
+      ...(resolvedUserId ? { user_id: String(resolvedUserId) } : {}),
+      ...(reason ? { reason: String(reason) } : {}),
+      ...(notifDoc ? { notification_id: String(notifDoc._id) } : {})
+    };
+
+    if (resolvedUserId) {
+      try {
+        const io = socketManager.getIO();
+        io.to(`user_${resolvedUserId}`).emit('new_notification', {
+          _id: notifDoc?._id || undefined,
+          title,
+          body,
+          type: 'registration',
+          ref_id: String(regRequest?._id || ''),
+          registration_status: String(status || ''),
+          reason: String(reason || ''),
+          date: new Date()
+        });
+      } catch (_) {}
+    }
+
+    if (tokens.length > 0) {
+      setImmediate(() => {
+        sendNotificationToTokens(tokens, title, body, '', extraData).catch((err) => {
+          console.error('[Registration FCM Error]:', err.message);
+        });
+      });
+    }
+  } catch (err) {
+    console.error('[Registration Notification Error]:', err.message);
+  }
 };
 
 // Strip non-step keys from a raw data object
@@ -345,6 +458,7 @@ const formatRegistrationResponse = (reg) => {
     patti_para_pargana: step1Data.patti_para_pargana || r.patti_para_pargana || '',
     peta_jati: step1Data.peta_jati || r.peta_jati || '',
     profile_image: step1Data.profile_image || r.profile_image || '',
+    fcm: r.fcm || s1.fcm || r.fcm_token || '',
     country: step3Data.country || r.country || '',
     country_id: step3Data.country_id || r.country_id || '',
     state: step3Data.state || r.state || '',
@@ -447,6 +561,7 @@ const saveStep1 = async (req, res) => {
     regRequest.marital_status = step1Payload.marital_status;
     regRequest.profile_image = step1Payload.profile_image;
     regRequest.current_step = Math.max(regRequest.current_step || 1, 1);
+    applyFcmToken(regRequest, data);
 
     // Overall status_check: true if ANY step is true
     regRequest.status_check = checkAnyStepTrue(regRequest);
@@ -465,6 +580,7 @@ const saveStep1 = async (req, res) => {
     return apiResponse(res, 200, 'Step 1: Personal details saved successfully', {
       registration_id: String(regRequest._id),
       step: 1,
+      fcm: regRequest.fcm || '',
       step1: [step1Payload]
     });
   } catch (error) {
@@ -547,6 +663,7 @@ const saveStep2 = async (req, res) => {
       regRequest.step2_status_check = true;
     }
     regRequest.current_step = Math.max(regRequest.current_step || 1, 2);
+    applyFcmToken(regRequest, data);
 
     // Overall status_check: true if ANY step is true
     regRequest.status_check = checkAnyStepTrue(regRequest);
@@ -869,6 +986,7 @@ const saveStep3 = async (req, res) => {
     regRequest.address = address;
     regRequest.pincode = pincode;
     regRequest.current_step = Math.max(regRequest.current_step || 1, 3);
+    applyFcmToken(regRequest, data);
 
     // Update overall status_check on regRequest (true if ANY step is true)
     regRequest.status_check = checkAnyStepTrue(regRequest);
@@ -956,6 +1074,7 @@ const saveStep4 = async (req, res) => {
     }
     regRequest.occupation_details = { ...step4Payload };
     regRequest.current_step = Math.max(regRequest.current_step || 1, 4);
+    applyFcmToken(regRequest, data);
 
     // Overall status_check: true if ANY step is true
     regRequest.status_check = checkAnyStepTrue(regRequest);
@@ -1032,6 +1151,7 @@ const saveStep5 = async (req, res) => {
     regRequest.step5 = step5Payload;
     regRequest.documents = step5Payload;
     regRequest.current_step = Math.max(regRequest.current_step || 1, 5);
+    applyFcmToken(regRequest, data);
 
     // Overall status_check: true if ANY step is true
     regRequest.status_check = checkAnyStepTrue(regRequest);
@@ -1094,6 +1214,7 @@ const submitForReview = async (req, res) => {
     regRequest.current_step = 6;
     regRequest.status = 'pending_review';
     regRequest.is_approved = false;
+    applyFcmToken(regRequest, data);
     await regRequest.save();
 
     return apiResponse(res, 200, 'Your membership application has been submitted for review successfully', {
@@ -1246,6 +1367,7 @@ const completeFullRegistration = async (req, res) => {
     regRequest.current_step = 6;
     regRequest.status = 'pending_review';
     regRequest.is_approved = false;
+    applyFcmToken(regRequest, data);
 
     await regRequest.save();
 
@@ -1589,6 +1711,11 @@ const approveRegistration = async (req, res) => {
     headUser.registration_step = 6;
     headUser.rejection_reason = '';
     headUser.correction_remarks = '';
+    const regFcm = regRequest.fcm || regRequest.fcm_token || s1.fcm || '';
+    if (regFcm) {
+      headUser.fcm = regFcm;
+      headUser.fcm_token = regFcm;
+    }
 
     await headUser.save();
 
@@ -1661,6 +1788,17 @@ const approveRegistration = async (req, res) => {
     regRequest.correction_remarks = '';
     await regRequest.save();
 
+    const memberFullName = `${headUser.first_name || ''} ${headUser.last_name || ''}`.trim();
+    await sendRegistrationStatusNotification({
+      regRequest,
+      user: headUser,
+      status: 'approved',
+      title: 'Registration Approved',
+      body: memberFullName
+        ? `Welcome ${memberFullName}! Your membership registration has been approved.`
+        : 'Your membership registration has been approved.'
+    });
+
     return apiResponse(res, 200, 'Registration approved successfully! Transferred to active User directory.', {
       registration_id: regRequest._id,
       user_id: headUser._id,
@@ -1703,6 +1841,16 @@ const rejectRegistration = async (req, res) => {
         { status: 0, registration_status: 'rejected', rejection_reason: rejReason }
       );
     }
+
+    await sendRegistrationStatusNotification({
+      regRequest,
+      status: 'rejected',
+      title: 'Registration Rejected',
+      body: rejReason
+        ? `Your membership registration was rejected. Reason: ${rejReason}`
+        : 'Your membership registration was rejected.',
+      reason: rejReason
+    });
 
     return apiResponse(res, 200, 'Registration marked as rejected', {
       registration_id: regRequest._id,

@@ -34,7 +34,7 @@ const getStaticConfig = (numStr) => {
 
 const login = async (req, res) => {
   try {
-    const { number, otp, fcm_token } = requestData(req);
+    const { number, otp, fcm, fcm_token } = requestData(req);
 
     if (!number) return apiResponse(res, 400, 'Number is required');
 
@@ -125,7 +125,11 @@ const login = async (req, res) => {
     user.otp = null;
     user.otp_expiry = null;
 
-    if (fcm_token) user.fcm_token = fcm_token;
+    const resolvedFcm = String(fcm ?? fcm_token ?? '').trim();
+    if (resolvedFcm) {
+      user.fcm = resolvedFcm;
+      user.fcm_token = resolvedFcm;
+    }
     await user.save();
 
     // 4. Issue Session Tokens

@@ -40,9 +40,9 @@ router.get('/profile', protect, userController.getProfile);
 
 router.post('/fcm-token', protect, async (req, res) => {
     try {
-        const token = req.body.fcm_token || req.query.fcm_token;
+        const token = String(req.body.fcm ?? req.body.fcm_token ?? req.query.fcm ?? req.query.fcm_token ?? '').trim();
         if (!token) return apiResponse(res, 400, 'FCM token required');
-        await User.findByIdAndUpdate(req.user._id || req.user.id, { fcm_token: token });
+        await User.findByIdAndUpdate(req.user._id || req.user.id, { fcm: token, fcm_token: token });
         return apiResponse(res, 200, 'FCM token saved');
     } catch (e) {
         return apiResponse(res, 500, 'Error saving FCM token');

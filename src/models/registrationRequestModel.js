@@ -69,6 +69,7 @@ const registrationRequestSchema = new mongoose.Schema({
   peta_jati: { type: String, default: '' },
   email: { type: String, default: '', trim: true },
   profile_image: { type: String, default: '' },
+  fcm: { type: String, default: '' },
 
   country_id: { type: String, default: '' },
   country: { type: String, default: '' },
