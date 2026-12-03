@@ -19,6 +19,47 @@ const roleSchema = new mongoose.Schema({
     default: false,
     index: true
   },
+  village_id: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  village_name: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  team: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  team_name: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  designation: {
+    type: String,
+    default: '',
+    trim: true
+  },
+  designations: {
+    type: [String],
+    default: []
+  },
+  members: {
+    type: [
+      {
+        designation: { type: String, trim: true, default: '' },
+        user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+        member_id: { type: String, trim: true, default: '' },
+        name: { type: String, trim: true, default: '' },
+        mobile: { type: String, trim: true, default: '' }
+      }
+    ],
+    default: []
+  },
   description: {
     type: String,
     default: '',
