@@ -11,7 +11,101 @@ const familyUtil = require('../utils/familyHelper');
 const { deleteFileFromExternalService } = require('../utils/fileUpload');
 const queryHelper = require('../utils/queryHelper');
 const { prepareFamilyFields, fullName } = require('../utils/familyHelper');
+const { sendNotificationToTokens } = require('../utils/fcmHelper');
+const Notification = require('../models/notificationModel');
+const socketManager = require('../config/socket');
 const XLSX = require('xlsx');
+
+const extractFcmToken = (req) => {
+  const candidates = [
+    req.body?.fcm,
+    req.body?.fcm_token,
+    req.body?.fcmToken,
+    req.body?.device_token,
+    req.body?.deviceToken,
+    req.query?.fcm,
+    req.query?.fcm_token,
+    req.headers?.['fcm'],
+    req.headers?.['fcm-token'],
+    req.headers?.['x-fcm-token']
+  ];
+  for (const raw of candidates) {
+    const val = Array.isArray(raw) ? raw.find(v => v !== undefined && v !== null && String(v).trim() !== '') : raw;
+    if (val === undefined || val === null) continue;
+    const trimmed = String(val).trim();
+    if (trimmed && trimmed.toLowerCase() !== 'null' && trimmed.toLowerCase() !== 'undefined') {
+      return trimmed;
+    }
+  }
+  return '';
+};
+
+const sendApprovalNotificationForUsers = async (users = []) => {
+  for (const u of users) {
+    try {
+      if (!u || !u._id) continue;
+      const memberFullName = `${u.first_name || ''} ${u.last_name || ''}`.trim();
+      const title = 'Registration Approved';
+      const body = memberFullName
+        ? `Welcome ${memberFullName}! Your membership registration has been approved.`
+        : 'Your membership registration has been approved.';
+
+      const notifDoc = await Notification.create({
+        title,
+        body,
+        image: '',
+        type: 'registration',
+        ref_id: String(u._id),
+        target_type: 'specific',
+        target_users: [u._id],
+        date: new Date()
+      });
+
+      try {
+        const io = socketManager.getIO();
+        io.to(`user_${u._id}`).emit('new_notification', {
+          _id: notifDoc?._id || undefined,
+          title,
+          body,
+          type: 'registration',
+          ref_id: String(u._id),
+          registration_status: 'approved',
+          date: new Date()
+        });
+      } catch (_) {}
+
+      const tokenSet = new Set();
+      [u.fcm, u.fcm_token, ...(Array.isArray(u.fcm_tokens) ? u.fcm_tokens : [])].forEach((t) => {
+        if (t !== undefined && t !== null) {
+          const trimmed = String(t).trim();
+          if (trimmed && trimmed.toLowerCase() !== 'null' && trimmed.toLowerCase() !== 'undefined') {
+            tokenSet.add(trimmed);
+          }
+        }
+      });
+
+      const tokens = [...tokenSet];
+      if (tokens.length > 0) {
+        const extraData = {
+          type: 'registration',
+          registration_status: 'approved',
+          ref_id: String(u._id),
+          user_id: String(u._id),
+          ...(notifDoc ? { notification_id: String(notifDoc._id) } : {})
+        };
+        setImmediate(() => {
+          sendNotificationToTokens(tokens, title, body, '', extraData).catch((err) => {
+            console.error('[User Approval FCM Error]:', err.message);
+          });
+        });
+      } else {
+        console.warn(`[User Approval FCM] No FCM token found for user ${u._id}`);
+      }
+    } catch (err) {
+      console.error('[User Approval Notification Error]:', err.message);
+    }
+  }
+};
 
 const sanitizeUser = (user) => {
   if (!user) return user;
@@ -50,12 +144,10 @@ const register = async (req, res) => {
       address,
       image,
       family_head_id,
-      familyHead,
-      fcm,
-      fcm_token
+      familyHead
     } = req.body;
 
-    const resolvedFcm = String(fcm ?? fcm_token ?? req.query?.fcm ?? req.query?.fcm_token ?? '').trim();
+    const resolvedFcm = extractFcmToken(req);
 
     if (!first_name || !number) {
       return res.status(400).json({ message: 'First name and number are required' });
@@ -1044,6 +1136,7 @@ const updateUser = async (req, res) => {
     if (!user) {
       return apiResponse(res, 404, 'User not found');
     }
+    const prevStatus = Number(user.status ?? 0);
 
     const familyData = await familyUtil.prepareFamilyFields({
       relation,
@@ -1087,6 +1180,15 @@ const updateUser = async (req, res) => {
     if (address !== undefined) user.address = address;
     if (designation !== undefined) user.designation = designation;
     if (status !== undefined) user.status = Number(status);
+    const isNewlyApproved = status !== undefined && Number(status) === 1 && prevStatus !== 1;
+    if (isNewlyApproved && req.body.registration_status === undefined) {
+      user.registration_status = 'approved';
+    }
+    const incomingFcm = extractFcmToken(req);
+    if (incomingFcm) {
+      user.fcm = incomingFcm;
+      user.fcm_token = incomingFcm;
+    }
     if (familyHead !== undefined) user.familyHead = familyHead === true || familyHead === 'true';
     user.family_head = familyData.family_head;
     if (password) user.password = password;
@@ -1097,6 +1199,10 @@ const updateUser = async (req, res) => {
     }
 
     await user.save();
+
+    if (isNewlyApproved) {
+      await sendApprovalNotificationForUsers([user]);
+    }
 
     // Sync updated village to CommitteeMember collection if applicable
     if (user.number && (village !== undefined || village_id !== undefined)) {
@@ -1317,10 +1423,26 @@ const bulkUpdateUsers = async (req, res) => {
     if (!userIds || !Array.isArray(userIds)) {
       return apiResponse(res, 400, 'userIds array is required');
     }
+    const targetStatus = Number(status);
+    const usersToApprove = targetStatus === 1
+      ? await User.find({ _id: { $in: userIds }, status: { $ne: 1 } })
+          .select('_id first_name last_name fcm fcm_token fcm_tokens')
+          .lean()
+      : [];
+
+    const updateFields = targetStatus === 1
+      ? { status: targetStatus, registration_status: 'approved' }
+      : { status: targetStatus };
+
     await User.updateMany(
       { _id: { $in: userIds } },
-      { $set: { status: Number(status) } }
+      { $set: updateFields }
     );
+
+    if (usersToApprove.length > 0) {
+      await sendApprovalNotificationForUsers(usersToApprove);
+    }
+
     return apiResponse(res, 200, 'Users updated successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error updating users', { error: error.message });
