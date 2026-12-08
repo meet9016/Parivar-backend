@@ -1419,13 +1419,56 @@ const deleteUser = async (req, res) => {
 
 const bulkUpdateUsers = async (req, res) => {
   try {
-    const { userIds, status } = req.body;
-    if (!userIds || !Array.isArray(userIds)) {
+    let rawUserIds = req.body.userIds ?? req.body.ids;
+    if (typeof rawUserIds === 'string') {
+      try {
+        rawUserIds = JSON.parse(rawUserIds);
+      } catch (_) {
+        rawUserIds = rawUserIds.split(',').map(s => s.trim()).filter(Boolean);
+      }
+    }
+
+    if (!Array.isArray(rawUserIds) || rawUserIds.length === 0) {
       return apiResponse(res, 400, 'userIds array is required');
     }
-    const targetStatus = Number(status);
+
+    const rawStatus = req.body.status;
+    let targetStatus = null;
+    if (rawStatus === 1 || rawStatus === '1' || rawStatus === true || String(rawStatus).toLowerCase() === 'active') {
+      targetStatus = 1;
+    } else if (rawStatus === 0 || rawStatus === '0' || rawStatus === false || String(rawStatus).toLowerCase() === 'inactive') {
+      targetStatus = 0;
+    }
+
+    if (targetStatus !== 0 && targetStatus !== 1) {
+      return apiResponse(res, 400, 'Valid status (1 for active, 0 for inactive) is required');
+    }
+
+    const cleanedIds = Array.from(new Set(rawUserIds.map(id => String(id || '').trim()).filter(Boolean)));
+    const objectIds = cleanedIds
+      .filter(id => mongoose.isValidObjectId(id))
+      .map(id => new mongoose.Types.ObjectId(id));
+    const memberIds = cleanedIds.filter(id => !mongoose.isValidObjectId(id));
+
+    const idClauses = [];
+    if (objectIds.length > 0) idClauses.push({ _id: { $in: objectIds } });
+    if (memberIds.length > 0) idClauses.push({ member_id: { $in: memberIds } });
+
+    if (idClauses.length === 0) {
+      return apiResponse(res, 400, 'No valid user IDs provided');
+    }
+
+    const baseFilter = idClauses.length === 1 ? idClauses[0] : { $or: idClauses };
+
+    const { getUserRoleScope } = require('../utils/roleScopeHelper');
+    const userScope = await getUserRoleScope(req.user, req.tenantConn);
+    const scopeClause = userScope.isRestricted ? userScope.buildQueryClause('user') : null;
+    const finalFilter = (scopeClause && Object.keys(scopeClause).length > 0)
+      ? { $and: [baseFilter, scopeClause] }
+      : baseFilter;
+
     const usersToApprove = targetStatus === 1
-      ? await User.find({ _id: { $in: userIds }, status: { $ne: 1 } })
+      ? await User.find({ $and: [finalFilter, { status: { $ne: 1 } }] })
           .select('_id first_name last_name fcm fcm_token fcm_tokens')
           .lean()
       : [];
@@ -1434,8 +1477,8 @@ const bulkUpdateUsers = async (req, res) => {
       ? { status: targetStatus, registration_status: 'approved' }
       : { status: targetStatus };
 
-    await User.updateMany(
-      { _id: { $in: userIds } },
+    const result = await User.updateMany(
+      finalFilter,
       { $set: updateFields }
     );
 
@@ -1443,7 +1486,17 @@ const bulkUpdateUsers = async (req, res) => {
       await sendApprovalNotificationForUsers(usersToApprove);
     }
 
-    return apiResponse(res, 200, 'Users updated successfully');
+    const count = result.modifiedCount ?? result.nModified ?? result.matchedCount ?? 0;
+    return apiResponse(
+      res,
+      200,
+      `${count} user(s) ${targetStatus === 1 ? 'activated' : 'deactivated'} successfully`,
+      {
+        matchedCount: result.matchedCount ?? result.n ?? 0,
+        modifiedCount: result.modifiedCount ?? result.nModified ?? 0,
+        status: targetStatus
+      }
+    );
   } catch (error) {
     return apiResponse(res, 500, 'Error updating users', { error: error.message });
   }
