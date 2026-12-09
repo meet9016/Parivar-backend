@@ -564,7 +564,8 @@ const saveTrustMember = async (req, res) => {
         const newMember = new TrustMember();
         newMember.trust_id = targetTrustId;
         newMember.trust_name = trustName;
-        newMember.role_id = item.role_id || req.body.role_id || undefined;
+        const rawRoleId = item.role_id !== undefined ? item.role_id : (item.designation ? undefined : req.body.role_id);
+        newMember.role_id = rawRoleId && mongoose.Types.ObjectId.isValid(rawRoleId) ? rawRoleId : undefined;
         newMember.name = item.name.trim();
         newMember.member_id = item.member_id !== undefined ? String(item.member_id).trim() : '';
         newMember.mobile = item.mobile.trim();
