@@ -26,7 +26,18 @@ const PERMISSION_MODULES = [
   { key: 'job-vacancy', label: 'Job Vacancies' },
   { key: 'posts', label: 'Posts' },
   { key: 'feedback', label: 'Feedback' },
-  { key: 'contact-inquiries', label: 'Contact Inquiries' }
+  { key: 'contact-inquiries', label: 'Contact Inquiries' },
+  { key: 'guruji', label: 'Guruji' },
+  { key: 'sant', label: 'Sant' },
+  { key: 'parche', label: 'Parche' },
+  { key: 'samaj-history', label: 'Samaj / History' },
+  { key: 'aarti', label: 'Aarti' },
+  { key: 'shubhechha-sandesh', label: 'Shubhechha Sandesh' },
+  { key: 'shok-sandesh', label: 'Shok Sandesh' },
+  { key: 'saujanyashree', label: 'Saujanyashree' },
+  { key: 'mandir', label: 'Mandir' },
+  { key: 'amara-hero', label: 'Amara Hero' },
+  { key: 'lekh', label: 'Lekh' }
 ];
 
 const PERMISSIONS = [
@@ -62,7 +73,18 @@ const LEGACY_PERMISSION_KEYS = [
   'settings.manage',
   'donations.manage',
   'expenses.manage',
-  'expense-category.manage'
+  'expense-category.manage',
+  'guruji.manage',
+  'sant.manage',
+  'parche.manage',
+  'samaj-history.manage',
+  'aarti.manage',
+  'shubhechha-sandesh.manage',
+  'shok-sandesh.manage',
+  'saujanyashree.manage',
+  'mandir.manage',
+  'amara-hero.manage',
+  'lekh.manage'
 ];
 
 const ALL_PERMISSION_KEYS = [

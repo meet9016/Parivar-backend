@@ -369,7 +369,18 @@ const legacyPermissionFor = (permission) => {
     'bank-details.': 'masters.manage',
     'expenses.': 'expenses.manage',
     'expense-category.': 'expense-category.manage',
-    'trust.': 'committee.manage'
+    'trust.': 'committee.manage',
+    'guruji.': 'guruji.manage',
+    'sant.': 'sant.manage',
+    'parche.': 'parche.manage',
+    'samaj-history.': 'samaj-history.manage',
+    'aarti.': 'aarti.manage',
+    'shubhechha-sandesh.': 'shubhechha-sandesh.manage',
+    'shok-sandesh.': 'shok-sandesh.manage',
+    'saujanyashree.': 'saujanyashree.manage',
+    'mandir.': 'mandir.manage',
+    'amara-hero.': 'amara-hero.manage',
+    'lekh.': 'lekh.manage'
   };
 
   return Object.entries(legacyMap).find(([prefix]) => permission.startsWith(prefix))?.[1] || permission;
