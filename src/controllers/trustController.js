@@ -418,7 +418,7 @@ const getTrustMembers = async (req, res) => {
       ],
       baseQuery,
       defaultSort: { createdAt: -1 },
-      populate: [{ path: 'trust_id', select: 'trust_name logo registration_number jurisdiction_label' }]
+      populate: [{ path: 'trust_id', select: 'trust_name logo registration_number jurisdiction_label contact_number' }]
     });
 
     const formatted = members.map(m => formatTrustMember(req, m));
