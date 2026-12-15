@@ -36,67 +36,89 @@ const login = async (req, res) => {
   try {
     const { number, otp, fcm, fcm_token } = requestData(req);
 
-    if (!number) return apiResponse(res, 400, 'Number is required');
+    const rawNumberInput = Array.isArray(number) ? number[0] : number;
+    if (!rawNumberInput || !String(rawNumberInput).trim()) {
+      return apiResponse(res, 400, 'Number is required');
+    }
 
-    const rawNumber = String(number).trim();
+    const rawNumber = String(rawNumberInput).trim();
     const cleanNumber = rawNumber.replace(/\D/g, '').slice(-10);
 
-    const user = await User.findOne({
+    const rawOtpInput = Array.isArray(otp) ? otp[0] : otp;
+    const cleanOtp = rawOtpInput !== undefined && rawOtpInput !== null ? String(rawOtpInput).trim() : '';
+
+    const numberQuery = {
       $or: [
         { number: rawNumber },
         { number: cleanNumber },
         { number: `+91${cleanNumber}` },
         { number: `91${cleanNumber}` }
       ]
-    }).select('-password');
+    };
 
-    if (!user) return apiResponse(res, 400, 'Invalid number');
+    const matchingUsers = await User.find(numberQuery)
+      .sort({ familyHead: -1, _id: 1 })
+      .select('-password');
 
+    if (!matchingUsers || matchingUsers.length === 0) {
+      return apiResponse(res, 400, 'Invalid number');
+    }
+
+    const user = matchingUsers[0];
     const now = new Date();
     const staticConfig = getStaticConfig(rawNumber) || getStaticConfig(user.number);
 
-
-    if (!otp) {
+    if (!cleanOtp) {
       if (staticConfig) {
-        user.otp = staticConfig.otp;
-        user.otp_expiry = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours valid
-        user.otp_last_sent = now;
-        await user.save();
+        const staticExpiry = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours valid
+        await User.updateMany(numberQuery, {
+          $set: {
+            otp: staticConfig.otp,
+            otp_expiry: staticExpiry,
+            otp_last_sent: now
+          }
+        });
         console.log(`[AUTH] Static OTP ${staticConfig.otp} set for test number ${cleanNumber} (No SMS sent)`);
         return apiResponse(res, 200, 'OTP sent successfully', { otp: staticConfig.otp });
       }
 
       // 1. Check & Reset Daily Rate Limit Tracker if 24 hours have passed
-      if (!user.otp_reset_day || now - new Date(user.otp_reset_day) >= 24 * 60 * 60 * 1000) {
-        user.otp_count = 0;
-        user.otp_reset_day = now;
-      }
+      const shouldResetDay = !user.otp_reset_day || now - new Date(user.otp_reset_day) >= 24 * 60 * 60 * 1000;
+      const nextOtpCount = shouldResetDay ? 1 : (user.otp_count || 0) + 1;
+      const nextResetDay = shouldResetDay ? now : user.otp_reset_day;
 
-      // 2. Strict Limit: Only 3 requests per day
-      // if (user.otp_count >= 3) {
-      //   return apiResponse(res, 429, 'Daily OTP request limit reached. Try again tomorrow.');
-      // }
-
-      // 3. Cooldown Control: Must wait 1 minute before requesting a resend
+      // 2. Cooldown Control: Must wait 1 minute before requesting a resend
       if (user.otp_last_sent && (now - new Date(user.otp_last_sent) < 60 * 1000)) {
         const secondsLeft = Math.ceil((60 * 1000 - (now - new Date(user.otp_last_sent))) / 1000);
         return apiResponse(res, 429, `Please wait ${secondsLeft} seconds before requesting another OTP.`);
       }
 
       const generatedOtp = generateOTP();
+      const otpExpiry = new Date(now.getTime() + 10 * 60 * 1000);
 
-      // Update rate limits and 10-minute expiry window
-      user.otp = generatedOtp;
-      user.otp_expiry = new Date(now.getTime() + 10 * 60 * 1000);
-      user.otp_last_sent = now;
-      user.otp_count += 1;
-      await user.save();
+      // Update OTP across all accounts sharing this mobile number for deterministic verification
+      await User.updateMany(numberQuery, {
+        $set: {
+          otp: generatedOtp,
+          otp_expiry: otpExpiry,
+          otp_last_sent: now
+        }
+      });
+      await User.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            otp_count: nextOtpCount,
+            otp_reset_day: nextResetDay
+          }
+        }
+      );
 
       // Dispatch via SMS gateway helper
-      const smsResult = await sendSMS(number, generatedOtp);
+      const smsResult = await sendSMS(cleanNumber, generatedOtp);
 
       if (!smsResult.success) {
-        console.warn(`[AUTH WARNING] SMS delivery failed for ${number}: ${smsResult.error}`);
+        console.warn(`[AUTH WARNING] SMS delivery failed for ${cleanNumber}: ${smsResult.error}`);
         // Still return 200 but inform user of SMS issue
         return apiResponse(res, 200, 'OTP generated but SMS delivery may have failed. Please check your network or try again.');
       }
@@ -107,33 +129,45 @@ const login = async (req, res) => {
     // ==========================================
     // SCENARIO B: VERIFY OTP
     // ==========================================
-    const isStaticMatch = staticConfig && (String(otp) === staticConfig.otp || String(otp) === '1234');
+    const isStaticMatch = staticConfig && (cleanOtp === staticConfig.otp || cleanOtp === '1234');
+    let verifiedUser = user;
 
     if (!isStaticMatch) {
-      // 1. Check if an OTP transaction exists or matches
-      if (!user.otp || user.otp !== String(otp)) {
+      // 1. Check if an OTP transaction exists and matches on any account sharing this number
+      const matchedOtpUser = matchingUsers.find(
+        (u) => u.otp !== null && u.otp !== undefined && String(u.otp).trim() === cleanOtp
+      );
+
+      if (!matchedOtpUser) {
         return apiResponse(res, 400, 'Invalid OTP');
       }
 
       // 2. Check if the 10-minute expiration has passed
-      if (now > new Date(user.otp_expiry)) {
+      if (!matchedOtpUser.otp_expiry || now > new Date(matchedOtpUser.otp_expiry)) {
         return apiResponse(res, 400, 'OTP has expired');
       }
+
+      verifiedUser = matchedOtpUser;
     }
 
     // 3. Clear token states immediately to avoid replay attacks
-    user.otp = null;
-    user.otp_expiry = null;
+    await User.updateMany(numberQuery, {
+      $set: {
+        otp: null,
+        otp_expiry: null
+      }
+    });
 
     const resolvedFcm = String(fcm ?? fcm_token ?? '').trim();
     if (resolvedFcm) {
-      user.fcm = resolvedFcm;
-      user.fcm_token = resolvedFcm;
+      await User.updateOne(
+        { _id: verifiedUser._id },
+        { $set: { fcm: resolvedFcm, fcm_token: resolvedFcm } }
+      );
     }
-    await user.save();
 
     // 4. Issue Session Tokens
-    const payload = tokenPayloadFor(user);
+    const payload = tokenPayloadFor(verifiedUser);
     const token = signArchiveToken(payload);
 
     return apiResponse(res, 200, 'Login successful', { token, user: payload });
