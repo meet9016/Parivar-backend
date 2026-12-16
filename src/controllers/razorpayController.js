@@ -142,6 +142,7 @@ const buildTransactionFilter = (queryParams = {}, baseConditions = []) => {
     search = '',
     status = '',
     method = '',
+    purpose = '',
     start_date = '',
     end_date = ''
   } = queryParams;
@@ -153,6 +154,11 @@ const buildTransactionFilter = (queryParams = {}, baseConditions = []) => {
   }
   if (method && method !== 'all') {
     andConditions.push({ method: String(method).toLowerCase() });
+  }
+  if (purpose && String(purpose).trim() && String(purpose).trim().toLowerCase() !== 'all') {
+    andConditions.push({
+      purpose: new RegExp(`^${escapeRegExp(String(purpose).trim())}$`, 'i')
+    });
   }
   if (start_date || end_date) {
     const paidAt = {};
@@ -220,6 +226,45 @@ const computeTransactionSummary = (rows = []) => rows.reduce((acc, item) => {
   total_amount: 0,
   captured_amount: 0
 });
+
+const computePurposeSummary = (rows = []) => {
+  const map = new Map();
+  rows.forEach((item) => {
+    const rawPurpose = String(item.purpose || '').trim() || 'General Payment';
+    const key = rawPurpose.toLowerCase();
+    if (!map.has(key)) {
+      map.set(key, {
+        purpose: rawPurpose,
+        total_count: 0,
+        captured_count: 0,
+        failed_count: 0,
+        pending_count: 0,
+        refunded_count: 0,
+        total_amount: 0,
+        captured_amount: 0
+      });
+    }
+    const entry = map.get(key);
+    const st = String(item.status || '').toLowerCase();
+    const amt = Number(item.amount || 0);
+    entry.total_count += 1;
+    entry.total_amount += amt;
+    if (st === 'captured' || st === 'paid') {
+      entry.captured_count += 1;
+      entry.captured_amount += amt;
+    } else if (st === 'failed') {
+      entry.failed_count += 1;
+    } else if (st === 'refunded') {
+      entry.refunded_count += 1;
+    } else {
+      entry.pending_count += 1;
+    }
+  });
+
+  return [...map.values()].sort(
+    (a, b) => (b.captured_amount - a.captured_amount) || (b.total_count - a.total_count)
+  );
+};
 
 const buildPaymentFields = (payment, existing = null) => {
   const notes = payment?.notes && !Array.isArray(payment.notes) ? payment.notes : {};
@@ -632,10 +677,12 @@ const getTransactions = async (req, res) => {
 
     const {
       page = 1,
-      limit = 15
+      limit = 15,
+      purpose = ''
     } = req.query;
 
     const filter = buildTransactionFilter(req.query);
+    const baseFilterWithoutPurpose = buildTransactionFilter({ ...req.query, purpose: '' });
 
     const parsedPage = Math.max(parseInt(page, 10) || 1, 1);
     const parsedLimit = Math.max(Math.min(parseInt(limit, 10) || 15, 100), 1);
@@ -650,11 +697,20 @@ const getTransactions = async (req, res) => {
       .limit(parsedLimit)
       .lean();
 
-    const allForSummary = await RazorpayTransaction.find(filter)
-      .select('amount status')
+    const baseRowsForSummary = await RazorpayTransaction.find(baseFilterWithoutPurpose)
+      .select('purpose amount status')
       .lean();
 
-    const summary = computeTransactionSummary(allForSummary);
+    const selectedPurposeLower = purpose && String(purpose).trim().toLowerCase() !== 'all'
+      ? String(purpose).trim().toLowerCase()
+      : '';
+    const summaryRows = selectedPurposeLower
+      ? baseRowsForSummary.filter(item => (String(item.purpose || '').trim() || 'General Payment').toLowerCase() === selectedPurposeLower)
+      : baseRowsForSummary;
+
+    const summary = computeTransactionSummary(summaryRows);
+    const purpose_summary = computePurposeSummary(baseRowsForSummary);
+    const purpose_options = purpose_summary.map(p => p.purpose);
 
     const { key_id, is_test_mode } = getRazorpayKeys();
 
@@ -663,6 +719,8 @@ const getTransactions = async (req, res) => {
       message: 'Razorpay transactions retrieved successfully',
       data: rows.map(formatTransaction),
       summary,
+      purpose_summary,
+      purpose_options,
       config: { key_id, is_test_mode },
       sync_status: syncStatus,
       pagination: {
@@ -692,7 +750,8 @@ const getMyTransactions = async (req, res) => {
     const ownershipConditions = buildUserOwnershipConditions(req.user);
     const {
       page = 1,
-      limit = 15
+      limit = 15,
+      purpose = ''
     } = req.query;
     const parsedPage = Math.max(parseInt(page, 10) || 1, 1);
     const parsedLimit = Math.max(Math.min(parseInt(limit, 10) || 15, 100), 1);
@@ -703,6 +762,8 @@ const getMyTransactions = async (req, res) => {
         message: 'My Razorpay transactions retrieved successfully',
         data: [],
         summary: computeTransactionSummary([]),
+        purpose_summary: [],
+        purpose_options: [],
         sync_status: syncStatus,
         pagination: {
           total: 0,
@@ -727,6 +788,10 @@ const getMyTransactions = async (req, res) => {
     }
 
     const filter = buildTransactionFilter(req.query, [{ $or: ownershipConditions }]);
+    const baseFilterWithoutPurpose = buildTransactionFilter(
+      { ...req.query, purpose: '' },
+      [{ $or: ownershipConditions }]
+    );
 
     const total = await RazorpayTransaction.countDocuments(filter);
     const totalPages = Math.max(Math.ceil(total / parsedLimit), 1);
@@ -738,17 +803,28 @@ const getMyTransactions = async (req, res) => {
       .limit(parsedLimit)
       .lean();
 
-    const allForSummary = await RazorpayTransaction.find(filter)
-      .select('amount status')
+    const baseRowsForSummary = await RazorpayTransaction.find(baseFilterWithoutPurpose)
+      .select('purpose amount status')
       .lean();
 
-    const summary = computeTransactionSummary(allForSummary);
+    const selectedPurposeLower = purpose && String(purpose).trim().toLowerCase() !== 'all'
+      ? String(purpose).trim().toLowerCase()
+      : '';
+    const summaryRows = selectedPurposeLower
+      ? baseRowsForSummary.filter(item => (String(item.purpose || '').trim() || 'General Payment').toLowerCase() === selectedPurposeLower)
+      : baseRowsForSummary;
+
+    const summary = computeTransactionSummary(summaryRows);
+    const purpose_summary = computePurposeSummary(baseRowsForSummary);
+    const purpose_options = purpose_summary.map(p => p.purpose);
 
     return res.status(200).json({
       status: 200,
       message: 'My Razorpay transactions retrieved successfully',
       data: rows.map(formatTransaction),
       summary,
+      purpose_summary,
+      purpose_options,
       sync_status: syncStatus,
       pagination: {
         total,

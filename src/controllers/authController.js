@@ -199,7 +199,7 @@ const logout = async (req, res) => {
         const decoded = jwt.verify(token, JWT_SECRET, { ignoreExpiration: true });
         if (!userId) userId = decoded.id || decoded._id || decoded.userId;
         decodedSessionId = decoded.session_id || null;
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const reqFcmToken = (req.body?.fcm_token || req.query?.fcm_token || '').trim();
