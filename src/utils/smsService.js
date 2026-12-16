@@ -1,67 +1,60 @@
 const axios = require('axios');
+const FormData = require('form-data');
 
+/**
+ * Send OTP SMS via Digitalks Techno API.
+ * @param {string|number} number - Recipient mobile number.
+ * @param {string|number} otp - OTP code to send.
+ * @returns {Promise<{success: boolean, data?: any, error?: string}>}
+ */
 const sendSMS = async (number, otp) => {
   try {
-    const apiKey = process.env.SMS_API_KEY;
-    const senderId = process.env.SMS_SENDER_ID;
-    const templateId = process.env.SMS_TEMPLATE_ID;
-    const entityId = process.env.SMS_ENTITY_ID;
-    const baseUrl = process.env.SMS_BASE_URL;
+    const apiUrl = process.env.SMS_API_URL || 'https://sms.digitalkstechno.com/api/send';
+    const uniqueId = process.env.SMS_UNIQUE_ID || 'TPL-JZ62EB';
+    const type = process.env.SMS_TYPE || 'app';
 
-    // Validate all required environment variables
-    if (!baseUrl) {
-      console.error("[SMS ERROR] SMS_BASE_URL is not configured");
-      return { success: false, error: "SMS_BASE_URL not configured" };
-    }
-    if (!apiKey) {
-      console.error("[SMS ERROR] SMS_API_KEY is not configured");
-      return { success: false, error: "SMS_API_KEY not configured" };
-    }
-    if (!senderId) {
-      console.error("[SMS ERROR] SMS_SENDER_ID is not configured");
-      return { success: false, error: "SMS_SENDER_ID not configured" };
-    }
-    if (!templateId) {
-      console.error("[SMS ERROR] SMS_TEMPLATE_ID is not configured");
-      return { success: false, error: "SMS_TEMPLATE_ID not configured" };
-    }
-    if (!entityId) {
-      console.error("[SMS ERROR] SMS_ENTITY_ID is not configured");
-      return { success: false, error: "SMS_ENTITY_ID not configured" };
+    const mobile = String(number || '').replace(/\D/g, '');
+    if (!mobile) {
+      console.error('[SMS ERROR] Mobile number is missing');
+      return { success: false, error: 'Mobile number is required' };
     }
 
-    const mobile = `91${number}`;
-    const message = `${otp} is your OTP to register for security reasons, do not share this OTP with anyone. Parivar SHOPNO`;
+    const form = new FormData();
+    form.append('unique_id', uniqueId);
+    form.append('number', mobile);
+    form.append('otp', String(otp ?? ''));
+    form.append('type', type);
 
-    const response = await axios.get(baseUrl, {
-      params: {
-        APIKey: apiKey,
-        senderid: senderId,
-        channel: "Trans",
-        DCS: 0,
-        flashsms: 0,
-        number: mobile,
-        text: message,
-        route: 1,
-        EntityId: entityId,
-        dlttemplateid: templateId
-      },
-      timeout: 10000
+    const response = await axios.post(apiUrl, form, {
+      headers: form.getHeaders(),
+      timeout: 20000
     });
 
-    if (response.data && response.data.ErrorCode === "000") {
-      return { success: true, data: response.data };
-    } else {
-      const errorMsg = response.data ? response.data.ErrorMessage : "Unknown API Error";
-      console.error(`[SMS ERROR] Failed to send OTP: ${errorMsg}`);
-      console.error("[SMS ERROR] API Response:", response.data);
-      return { success: false, error: errorMsg };
+    const data = response.data;
+    const isSuccess =
+      data &&
+      (data.status === true ||
+        data.status === 'true' ||
+        data.status === 'success' ||
+        data.success === true ||
+        (data.status === undefined && data.success === undefined && response.status >= 200 && response.status < 300));
+
+    if (isSuccess) {
+      return { success: true, data };
     }
 
-  } catch (error) {
-    const errorMsg = error.response?.data?.message || error.message || 'Unknown error';
+    const errorMsg = (data && (data.message || data.error || data.ErrorMessage)) || 'Unknown API Error';
     console.error(`[SMS ERROR] Failed to send OTP: ${errorMsg}`);
-    console.error(`[SMS ERROR] Full error:`, error.response?.data || error);
+    console.error('[SMS ERROR] API Response:', data);
+    return { success: false, error: errorMsg };
+  } catch (error) {
+    const errorMsg =
+      error.response?.data?.message ||
+      error.response?.data?.error ||
+      error.message ||
+      'Unknown error';
+    console.error(`[SMS ERROR] Failed to send OTP: ${errorMsg}`);
+    console.error('[SMS ERROR] Full error:', error.response?.data || error);
     return { success: false, error: errorMsg };
   }
 };

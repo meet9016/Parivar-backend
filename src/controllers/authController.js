@@ -41,23 +41,25 @@ const login = async (req, res) => {
 
     const rawNumber = String(number).trim();
     const cleanNumber = rawNumber.replace(/\D/g, '').slice(-10);
+    const normalizedOtp = otp !== undefined && otp !== null ? String(otp).trim() : '';
 
-    const user = await User.findOne({
+    const users = await User.find({
       $or: [
         { number: rawNumber },
         { number: cleanNumber },
         { number: `+91${cleanNumber}` },
         { number: `91${cleanNumber}` }
       ]
-    }).select('-password');
+    }).sort({ _id: 1 }).select('-password');
 
-    if (!user) return apiResponse(res, 400, 'Invalid number');
+    if (!users || users.length === 0) return apiResponse(res, 400, 'Invalid number');
 
+    let user = users[0];
     const now = new Date();
     const staticConfig = getStaticConfig(rawNumber) || getStaticConfig(user.number);
 
 
-    if (!otp) {
+    if (!normalizedOtp) {
       if (staticConfig) {
         user.otp = staticConfig.otp;
         user.otp_expiry = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours valid
@@ -108,13 +110,17 @@ const login = async (req, res) => {
     // ==========================================
     // SCENARIO B: VERIFY OTP
     // ==========================================
-    const isStaticMatch = staticConfig && (String(otp) === staticConfig.otp || String(otp) === '1234');
+    const isStaticMatch = staticConfig && (normalizedOtp === staticConfig.otp || normalizedOtp === '1234');
 
     if (!isStaticMatch) {
-      // 1. Check if an OTP transaction exists or matches
-      if (!user.otp || user.otp !== String(otp)) {
+      // Match across any family member sharing the same phone number
+      const matchedUser = users.find((u) => u.otp && String(u.otp).trim() === normalizedOtp);
+      if (!matchedUser) {
+        const reason = users.some((u) => Boolean(u.otp)) ? 'OTP mismatch' : 'No active OTP in DB';
+        console.warn(`[AUTH WARNING] Invalid OTP for ${cleanNumber}: ${reason}`);
         return apiResponse(res, 400, 'Invalid OTP');
       }
+      user = matchedUser;
 
       // 2. Check if the 10-minute expiration has passed
       if (now > new Date(user.otp_expiry)) {
