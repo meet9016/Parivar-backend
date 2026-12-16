@@ -80,12 +80,146 @@ const formatTransaction = (doc) => {
     error_code: obj.error_code || '',
     error_description: obj.error_description || '',
     notes: obj.notes || {},
+    user_id: obj.user_id || obj.created_by?.id || '',
+    member_id: obj.member_id || obj.notes?.member_id || '',
     paid_at: obj.paid_at || obj.createdAt,
     createdAt: obj.createdAt,
     updatedAt: obj.updatedAt,
     source: obj.source || 'app'
   };
 };
+
+const getUserDisplayName = (user) => {
+  if (!user) return '';
+  if (user.name && String(user.name).trim()) return String(user.name).trim();
+  return [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(' ').trim();
+};
+
+const buildUserOwnershipConditions = (user) => {
+  if (!user) return [];
+
+  const userIds = [...new Set([user._id, user.id].filter(Boolean).map(String))];
+  const memberId = user.member_id ? String(user.member_id).trim() : '';
+  const rawNumber = user.number ? String(user.number).trim() : '';
+  const digits = rawNumber.replace(/\D/g, '');
+  const cleanNumber = digits.length >= 10 ? digits.slice(-10) : '';
+
+  const phoneVariants = cleanNumber.length === 10
+    ? [...new Set([rawNumber, cleanNumber, `+91${cleanNumber}`, `91${cleanNumber}`, `0${cleanNumber}`].filter(Boolean))]
+    : (rawNumber ? [rawNumber] : []);
+
+  const conditions = [];
+
+  userIds.forEach((uid) => {
+    conditions.push(
+      { user_id: uid },
+      { 'created_by.id': uid },
+      { 'notes.user_id': uid },
+      { reference_type: 'user', reference_id: uid }
+    );
+  });
+
+  if (memberId) {
+    conditions.push(
+      { member_id: memberId },
+      { 'notes.member_id': memberId }
+    );
+  }
+
+  if (phoneVariants.length > 0) {
+    conditions.push(
+      { payer_contact: { $in: phoneVariants } },
+      { 'notes.payer_contact': { $in: phoneVariants } },
+      { 'raw_payment.contact': { $in: phoneVariants } }
+    );
+  }
+
+  return conditions;
+};
+
+const buildTransactionFilter = (queryParams = {}, baseConditions = []) => {
+  const {
+    search = '',
+    status = '',
+    method = '',
+    start_date = '',
+    end_date = ''
+  } = queryParams;
+
+  const andConditions = [...baseConditions];
+
+  if (status && status !== 'all') {
+    andConditions.push({ status: String(status).toLowerCase() });
+  }
+  if (method && method !== 'all') {
+    andConditions.push({ method: String(method).toLowerCase() });
+  }
+  if (start_date || end_date) {
+    const paidAt = {};
+    if (start_date) {
+      const start = new Date(start_date);
+      if (!Number.isNaN(start.getTime())) paidAt.$gte = start;
+    }
+    if (end_date) {
+      const end = new Date(end_date);
+      if (!Number.isNaN(end.getTime())) {
+        end.setHours(23, 59, 59, 999);
+        paidAt.$lte = end;
+      }
+    }
+    if (Object.keys(paidAt).length > 0) {
+      andConditions.push({ paid_at: paidAt });
+    }
+  }
+
+  if (search && String(search).trim()) {
+    const regex = new RegExp(escapeRegExp(String(search).trim()), 'i');
+    andConditions.push({
+      $or: [
+        { razorpay_payment_id: regex },
+        { razorpay_order_id: regex },
+        { payer_name: regex },
+        { payer_email: regex },
+        { payer_contact: regex },
+        { purpose: regex },
+        { description: regex },
+        { method: regex },
+        { receipt: regex },
+        { vpa: regex }
+      ]
+    });
+  }
+
+  if (andConditions.length === 0) return {};
+  if (andConditions.length === 1) return andConditions[0];
+  return { $and: andConditions };
+};
+
+const computeTransactionSummary = (rows = []) => rows.reduce((acc, item) => {
+  const st = String(item.status || '').toLowerCase();
+  const amt = Number(item.amount || 0);
+  acc.total_count += 1;
+  acc.total_amount += amt;
+  if (st === 'captured' || st === 'paid') {
+    acc.captured_count += 1;
+    acc.captured_amount += amt;
+  } else if (st === 'failed') {
+    acc.failed_count += 1;
+  } else if (st === 'refunded') {
+    acc.refunded_count += 1;
+  } else {
+    acc.pending_count += 1;
+  }
+  return acc;
+}, {
+  total_count: 0,
+  captured_count: 0,
+  failed_count: 0,
+  pending_count: 0,
+  refunded_count: 0,
+  total_amount: 0,
+  captured_amount: 0
+});
 
 const buildPaymentFields = (payment, existing = null) => {
   const notes = payment?.notes && !Array.isArray(payment.notes) ? payment.notes : {};
@@ -117,6 +251,8 @@ const buildPaymentFields = (payment, existing = null) => {
     error_code: payment?.error_code || existing?.error_code || '',
     error_description: payment?.error_description || existing?.error_description || '',
     notes: Object.keys(notes).length ? notes : (existing?.notes || {}),
+    user_id: existing?.user_id || notes.user_id || '',
+    member_id: existing?.member_id || notes.member_id || '',
     raw_payment: payment || existing?.raw_payment || null,
     paid_at: paidAt
   };
@@ -217,14 +353,19 @@ const createOrder = async (req, res) => {
     const client = createRazorpayClient();
 
     const receipt = `rcpt_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const userDisplayName = getUserDisplayName(req.user);
+    const currentUserId = req.user ? String(req.user._id || req.user.id || '') : '';
+    const currentMemberId = req.user?.member_id ? String(req.user.member_id) : '';
     const orderNotes = {
       ...(notes && typeof notes === 'object' ? notes : {}),
-      payer_name: String(payer_name || req.user?.name || '').slice(0, 200),
+      payer_name: String(payer_name || userDisplayName || '').slice(0, 200),
       payer_email: String(payer_email || req.user?.email || '').slice(0, 200),
       payer_contact: String(payer_contact || req.user?.number || '').slice(0, 50),
       purpose: String(purpose || 'General Payment').slice(0, 200),
       reference_type: String(reference_type || 'general').slice(0, 50),
-      create_donation: create_donation ? 'true' : 'false'
+      create_donation: create_donation ? 'true' : 'false',
+      ...(currentUserId ? { user_id: currentUserId } : {}),
+      ...(currentMemberId ? { member_id: currentMemberId } : {})
     };
 
     const orderRes = await client.post('/orders', {
@@ -245,7 +386,7 @@ const createOrder = async (req, res) => {
       currency: order.currency || 'INR',
       receipt: order.receipt || receipt,
       status: order.status || 'created',
-      payer_name: payer_name || req.user?.name || '',
+      payer_name: payer_name || userDisplayName || '',
       payer_email: payer_email || req.user?.email || '',
       payer_contact: payer_contact || req.user?.number || '',
       purpose: purpose || 'General Payment',
@@ -254,9 +395,11 @@ const createOrder = async (req, res) => {
       reference_id: reference_id || '',
       notes: orderNotes,
       paid_at: new Date(),
+      user_id: currentUserId,
+      member_id: currentMemberId,
       created_by: req.user ? {
-        id: String(req.user._id || req.user.id || ''),
-        name: req.user.name || req.user.first_name || 'Admin'
+        id: currentUserId,
+        name: userDisplayName || 'Member'
       } : null,
       source: 'app'
     });
@@ -354,6 +497,22 @@ const verifyPayment = async (req, res) => {
       });
     }
 
+    if (!tx.user_id && req.user) {
+      tx.user_id = String(req.user._id || req.user.id || '');
+    }
+    if (!tx.member_id && req.user?.member_id) {
+      tx.member_id = String(req.user.member_id);
+    }
+    if (!tx.created_by && req.user) {
+      tx.created_by = {
+        id: String(req.user._id || req.user.id || ''),
+        name: getUserDisplayName(req.user) || 'Member'
+      };
+    }
+    if (!tx.payer_contact && req.user?.number) {
+      tx.payer_contact = String(req.user.number);
+    }
+
     const shouldCreateDonation =
       (create_donation === true || create_donation === 'true' || tx.notes?.create_donation === 'true') &&
       !tx.donation_id &&
@@ -422,6 +581,15 @@ const recordFailedPayment = async (req, res) => {
         status: 'failed',
         error_code,
         error_description,
+        payer_name: getUserDisplayName(req.user),
+        payer_email: req.user?.email || '',
+        payer_contact: req.user?.number || '',
+        user_id: req.user ? String(req.user._id || req.user.id || '') : '',
+        member_id: req.user?.member_id ? String(req.user.member_id) : '',
+        created_by: req.user ? {
+          id: String(req.user._id || req.user.id || ''),
+          name: getUserDisplayName(req.user) || 'Member'
+        } : null,
         paid_at: new Date(),
         source: 'app'
       });
@@ -463,53 +631,11 @@ const getTransactions = async (req, res) => {
     }
 
     const {
-      search = '',
-      status = '',
-      method = '',
-      start_date = '',
-      end_date = '',
       page = 1,
       limit = 15
     } = req.query;
 
-    const filter = {};
-    if (status && status !== 'all') {
-      filter.status = String(status).toLowerCase();
-    }
-    if (method && method !== 'all') {
-      filter.method = String(method).toLowerCase();
-    }
-    if (start_date || end_date) {
-      filter.paid_at = {};
-      if (start_date) {
-        const start = new Date(start_date);
-        if (!Number.isNaN(start.getTime())) filter.paid_at.$gte = start;
-      }
-      if (end_date) {
-        const end = new Date(end_date);
-        if (!Number.isNaN(end.getTime())) {
-          end.setHours(23, 59, 59, 999);
-          filter.paid_at.$lte = end;
-        }
-      }
-      if (Object.keys(filter.paid_at).length === 0) delete filter.paid_at;
-    }
-
-    if (search && String(search).trim()) {
-      const regex = new RegExp(escapeRegExp(String(search).trim()), 'i');
-      filter.$or = [
-        { razorpay_payment_id: regex },
-        { razorpay_order_id: regex },
-        { payer_name: regex },
-        { payer_email: regex },
-        { payer_contact: regex },
-        { purpose: regex },
-        { description: regex },
-        { method: regex },
-        { receipt: regex },
-        { vpa: regex }
-      ];
-    }
+    const filter = buildTransactionFilter(req.query);
 
     const parsedPage = Math.max(parseInt(page, 10) || 1, 1);
     const parsedLimit = Math.max(Math.min(parseInt(limit, 10) || 15, 100), 1);
@@ -528,31 +654,7 @@ const getTransactions = async (req, res) => {
       .select('amount status')
       .lean();
 
-    const summary = allForSummary.reduce((acc, item) => {
-      const st = String(item.status || '').toLowerCase();
-      const amt = Number(item.amount || 0);
-      acc.total_count += 1;
-      acc.total_amount += amt;
-      if (st === 'captured' || st === 'paid') {
-        acc.captured_count += 1;
-        acc.captured_amount += amt;
-      } else if (st === 'failed') {
-        acc.failed_count += 1;
-      } else if (st === 'refunded') {
-        acc.refunded_count += 1;
-      } else {
-        acc.pending_count += 1;
-      }
-      return acc;
-    }, {
-      total_count: 0,
-      captured_count: 0,
-      failed_count: 0,
-      pending_count: 0,
-      refunded_count: 0,
-      total_amount: 0,
-      captured_amount: 0
-    });
+    const summary = computeTransactionSummary(allForSummary);
 
     const { key_id, is_test_mode } = getRazorpayKeys();
 
@@ -575,6 +677,143 @@ const getTransactions = async (req, res) => {
   } catch (error) {
     console.error('Razorpay getTransactions error:', error.message);
     return apiResponse(res, 500, error.message || 'Failed to retrieve Razorpay transactions');
+  }
+};
+
+// GET /api/razorpay/my-transactions (Mobile App: Logged-in user's own transactions only)
+const getMyTransactions = async (req, res) => {
+  let syncStatus = { synced: false, error: null };
+
+  try {
+    if (!req.user) {
+      return apiResponse(res, 401, 'Unauthorized: User not identified');
+    }
+
+    const ownershipConditions = buildUserOwnershipConditions(req.user);
+    const {
+      page = 1,
+      limit = 15
+    } = req.query;
+    const parsedPage = Math.max(parseInt(page, 10) || 1, 1);
+    const parsedLimit = Math.max(Math.min(parseInt(limit, 10) || 15, 100), 1);
+
+    if (ownershipConditions.length === 0) {
+      return res.status(200).json({
+        status: 200,
+        message: 'My Razorpay transactions retrieved successfully',
+        data: [],
+        summary: computeTransactionSummary([]),
+        sync_status: syncStatus,
+        pagination: {
+          total: 0,
+          page: 1,
+          limit: parsedLimit,
+          totalPages: 1,
+          hasPrevPage: false,
+          hasNextPage: false
+        }
+      });
+    }
+
+    if (req.query.sync === 'true') {
+      try {
+        syncStatus = await syncPaymentsFromRazorpay(req.query.sync_count || 50);
+      } catch (syncErr) {
+        syncStatus = {
+          synced: false,
+          error: syncErr.response?.data?.error?.description || syncErr.message
+        };
+      }
+    }
+
+    const filter = buildTransactionFilter(req.query, [{ $or: ownershipConditions }]);
+
+    const total = await RazorpayTransaction.countDocuments(filter);
+    const totalPages = Math.max(Math.ceil(total / parsedLimit), 1);
+    const safePage = Math.min(parsedPage, totalPages);
+
+    const rows = await RazorpayTransaction.find(filter)
+      .sort({ paid_at: -1, createdAt: -1 })
+      .skip((safePage - 1) * parsedLimit)
+      .limit(parsedLimit)
+      .lean();
+
+    const allForSummary = await RazorpayTransaction.find(filter)
+      .select('amount status')
+      .lean();
+
+    const summary = computeTransactionSummary(allForSummary);
+
+    return res.status(200).json({
+      status: 200,
+      message: 'My Razorpay transactions retrieved successfully',
+      data: rows.map(formatTransaction),
+      summary,
+      sync_status: syncStatus,
+      pagination: {
+        total,
+        page: safePage,
+        limit: parsedLimit,
+        totalPages,
+        hasPrevPage: safePage > 1,
+        hasNextPage: safePage < totalPages
+      }
+    });
+  } catch (error) {
+    console.error('Razorpay getMyTransactions error:', error.message);
+    return apiResponse(res, 500, error.message || 'Failed to retrieve your Razorpay transactions');
+  }
+};
+
+// GET /api/razorpay/my-transactions/:id (Mobile App: Logged-in user's single transaction)
+const getMyTransactionById = async (req, res) => {
+  try {
+    if (!req.user) {
+      return apiResponse(res, 401, 'Unauthorized: User not identified');
+    }
+
+    const ownershipConditions = buildUserOwnershipConditions(req.user);
+    if (ownershipConditions.length === 0) {
+      return apiResponse(res, 404, 'Transaction not found');
+    }
+
+    const { id } = req.params;
+    const idConditions = [
+      { id },
+      { razorpay_payment_id: id },
+      { razorpay_order_id: id }
+    ];
+    if (mongoose.isValidObjectId(id)) {
+      idConditions.push({ _id: id });
+    }
+
+    const tx = await RazorpayTransaction.findOne({
+      $and: [
+        { $or: idConditions },
+        { $or: ownershipConditions }
+      ]
+    });
+
+    if (!tx) {
+      return apiResponse(res, 404, 'Transaction not found');
+    }
+
+    if (tx.razorpay_payment_id) {
+      try {
+        const client = createRazorpayClient();
+        const paymentRes = await client.get(`/payments/${tx.razorpay_payment_id}`);
+        if (paymentRes.data) {
+          Object.assign(tx, buildPaymentFields(paymentRes.data, tx));
+          await tx.save();
+        }
+      } catch (err) {
+        // Keep stored transaction if Razorpay live refresh fails
+      }
+    }
+
+    return apiResponse(res, 200, 'Transaction retrieved successfully', formatTransaction(tx));
+  } catch (error) {
+    return apiResponse(res, 500, error.message || 'Failed to retrieve transaction');
   }
 };
 
@@ -622,5 +861,7 @@ module.exports = {
   recordFailedPayment,
   syncTransactions,
   getTransactions,
-  getTransactionById
+  getTransactionById,
+  getMyTransactions,
+  getMyTransactionById
 };

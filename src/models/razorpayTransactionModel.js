@@ -155,6 +155,18 @@ const razorpayTransactionSchema = new mongoose.Schema({
     default: Date.now,
     index: true
   },
+  user_id: {
+    type: String,
+    default: '',
+    trim: true,
+    index: true
+  },
+  member_id: {
+    type: String,
+    default: '',
+    trim: true,
+    index: true
+  },
   created_by: {
     type: mongoose.Schema.Types.Mixed,
     default: null
