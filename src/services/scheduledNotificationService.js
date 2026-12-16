@@ -4,9 +4,17 @@ const tenantSchema = require('../models/tenantSchema');
 const { createAndBroadcast } = require('../controllers/notificationController');
 const { publicUrl } = require('../utils/apiResponse');
 const Suvichar = require('../models/suvicharModel');
+const { tenantContext } = require('../utils/tenantContext');
 
 let schedulerInterval = null;
 let isRunning = false;
+
+const runInTenant = (conn, fn) => {
+  if (conn && conn !== mongoose.connection) {
+    return tenantContext.run({ tenantConn: conn }, fn);
+  }
+  return fn();
+};
 
 /**
  * Checks all active database connections (default + tenants)
@@ -48,6 +56,7 @@ const checkAndSendScheduledNotifications = async () => {
 
       const Event = conn.models.Event;
       const News = conn.models.News;
+      const tenantConnForCtx = conn === mongoose.connection ? null : conn;
 
       // Process Events
       if (Event) {
@@ -60,10 +69,15 @@ const checkAndSendScheduledNotifications = async () => {
           }).lean();
 
           for (const ev of dueEvents) {
-            console.log(`[Scheduler] ⏰ Auto-sending event reminder for "${ev.title}" in DB [${name}]`);
+            // Atomically claim this event so concurrent processes cannot double-send
+            const claimedEvent = await Event.findOneAndUpdate(
+              { _id: ev._id, reminder_sent: { $ne: true } },
+              { $set: { reminder_sent: true } },
+              { new: true }
+            ).lean();
+            if (!claimedEvent) continue;
 
-            // Mark as sent first to prevent duplicate sends across concurrent runs
-            await Event.updateOne({ _id: ev._id }, { $set: { reminder_sent: true } });
+            console.log(`[Scheduler] ⏰ Auto-sending event reminder for "${ev.title}" in DB [${name}]`);
 
             const fakeReq = {
               protocol: 'http',
@@ -74,17 +88,20 @@ const checkAndSendScheduledNotifications = async () => {
             const imageUrl = ev.image ? publicUrl(fakeReq, ev.image) : '';
             const eventDate = ev.start_time || ev.event_date || ev.createdAt || '';
 
-            await createAndBroadcast({
-              title: `Event Reminder: ${ev.title}`,
-              body: ev.description?.slice(0, 150) || `Today is ${ev.title}! Don't forget to join.`,
-              image: imageUrl,
-              type: 'event',
-              ref_id: String(ev._id || ev.id),
-              date: eventDate,
-              event_location: ev.event_location || '',
-              target_type: ev.target_type || 'all',
-              target_users: ev.target_users || []
-            });
+            await runInTenant(conn, () =>
+              createAndBroadcast({
+                title: `Event Reminder: ${ev.title}`,
+                body: ev.description?.slice(0, 150) || `Today is ${ev.title}! Don't forget to join.`,
+                image: imageUrl,
+                type: 'event',
+                ref_id: String(ev._id || ev.id),
+                date: eventDate,
+                event_location: ev.event_location || '',
+                target_type: ev.target_type || 'all',
+                target_users: ev.target_users || [],
+                tenantConn: tenantConnForCtx
+              })
+            );
           }
         } catch (eventErr) {
           console.error(`[Scheduler Event Error in ${name}]:`, eventErr.message);
@@ -102,10 +119,15 @@ const checkAndSendScheduledNotifications = async () => {
           }).lean();
 
           for (const nw of dueNews) {
-            console.log(`[Scheduler] 📰 Auto-sending news reminder for "${nw.title}" in DB [${name}]`);
+            // Atomically claim this news item
+            const claimedNews = await News.findOneAndUpdate(
+              { _id: nw._id, reminder_sent: { $ne: true } },
+              { $set: { reminder_sent: true } },
+              { new: true }
+            ).lean();
+            if (!claimedNews) continue;
 
-            // Mark as sent first
-            await News.updateOne({ _id: nw._id }, { $set: { reminder_sent: true } });
+            console.log(`[Scheduler] 📰 Auto-sending news reminder for "${nw.title}" in DB [${name}]`);
 
             const fakeReq = {
               protocol: 'http',
@@ -116,16 +138,19 @@ const checkAndSendScheduledNotifications = async () => {
             const imageUrl = nw.image ? publicUrl(fakeReq, nw.image) : '';
             const newsDate = nw.date || nw.cdate || nw.createdAt || '';
 
-            await createAndBroadcast({
-              title: nw.title,
-              body: nw.description?.slice(0, 150) || nw.content?.slice(0, 150) || '',
-              image: imageUrl,
-              type: 'news',
-              ref_id: String(nw._id || nw.id),
-              date: newsDate,
-              target_type: nw.target_type || 'all',
-              target_users: nw.target_users || []
-            });
+            await runInTenant(conn, () =>
+              createAndBroadcast({
+                title: nw.title,
+                body: nw.description?.slice(0, 150) || nw.content?.slice(0, 150) || '',
+                image: imageUrl,
+                type: 'news',
+                ref_id: String(nw._id || nw.id),
+                date: newsDate,
+                target_type: nw.target_type || 'all',
+                target_users: nw.target_users || [],
+                tenantConn: tenantConnForCtx
+              })
+            );
           }
         } catch (newsErr) {
           console.error(`[Scheduler News Error in ${name}]:`, newsErr.message);
@@ -157,12 +182,14 @@ const checkAndSendScheduledNotifications = async () => {
           }).lean();
 
           for (const suv of dueSuvichars) {
-            console.log(`[Scheduler] ✨ Auto-sending Daily Suvichar notification for "${suv.title || 'આજનો સુવિચાર'}" in DB [${name}] to ALL members`);
+            const claimedSuvichar = await SuvicharModel.findOneAndUpdate(
+              { _id: suv._id, notification_sent: { $ne: true }, reminder_sent: { $ne: true } },
+              { $set: { notification_sent: true, reminder_sent: true, notified_date: todayDateStr } },
+              { new: true }
+            ).lean();
+            if (!claimedSuvichar) continue;
 
-            await SuvicharModel.updateOne(
-              { _id: suv._id },
-              { $set: { notification_sent: true, reminder_sent: true, notified_date: todayDateStr } }
-            );
+            console.log(`[Scheduler] ✨ Auto-sending Daily Suvichar notification for "${suv.title || 'આજનો સુવિચાર'}" in DB [${name}] to ALL members`);
 
             const fakeReq = {
               protocol: 'http',
@@ -176,16 +203,19 @@ const checkAndSendScheduledNotifications = async () => {
             const varVal = suv.var || suv.vaar || '';
             const vaarText = varVal ? ` (${varVal})` : '';
 
-            await createAndBroadcast({
-              title: `✨ આજનો સુવિચાર${vaarText}`,
-              body: `${thoughtText}${authorText}`.slice(0, 200),
-              image: imageUrl,
-              type: 'suvichar',
-              ref_id: String(suv._id || suv.id),
-              date: suv.date || now,
-              target_type: 'all',
-              target_users: []
-            });
+            await runInTenant(conn, () =>
+              createAndBroadcast({
+                title: `✨ આજનો સુવિચાર${vaarText}`,
+                body: `${thoughtText}${authorText}`.slice(0, 200),
+                image: imageUrl,
+                type: 'suvichar',
+                ref_id: String(suv._id || suv.id),
+                date: suv.date || now,
+                target_type: 'all',
+                target_users: [],
+                tenantConn: tenantConnForCtx
+              })
+            );
           }
         } catch (suvErr) {
           console.error(`[Scheduler Suvichar Error in ${name}]:`, suvErr.message);
@@ -222,11 +252,22 @@ const checkAndSendScheduledNotifications = async () => {
           }).lean();
 
           for (const bUser of birthdayUsers) {
+            const claimedBUser = await User.findOneAndUpdate(
+              {
+                _id: bUser._id,
+                $or: [
+                  { birthday_notification_year: { $ne: currentYear } },
+                  { birthday_notification_year: { $exists: false } },
+                  { birthday_notification_year: null }
+                ]
+              },
+              { $set: { birthday_notification_year: currentYear } },
+              { new: true }
+            ).lean();
+            if (!claimedBUser) continue;
+
             const memberName = [bUser.first_name, bUser.middle_name, bUser.last_name].filter(Boolean).join(' ') || 'Member';
             console.log(`[Scheduler] 🎂 Auto-sending Birthday Wish specifically to "${memberName}" in DB [${name}]`);
-
-            // Mark as notified for current year
-            await User.updateOne({ _id: bUser._id }, { $set: { birthday_notification_year: currentYear } });
 
             const fakeReq = {
               protocol: 'http',
@@ -235,16 +276,19 @@ const checkAndSendScheduledNotifications = async () => {
             };
             const userImage = bUser.image || bUser.profile_image ? publicUrl(fakeReq, bUser.image || bUser.profile_image) : '';
 
-            await createAndBroadcast({
-              title: `🎂 Happy Birthday ${memberName}!`,
-              body: `Wishing you a very Happy Birthday filled with joy, peace, and prosperity! 🎉`,
-              image: userImage,
-              type: 'birthday',
-              ref_id: String(bUser._id || bUser.id),
-              target_type: 'specific', // Send specifically to the user whose birthday it is
-              target_users: [bUser._id],
-              expires_at: endOfToday // Disappears automatically when the day ends
-            });
+            await runInTenant(conn, () =>
+              createAndBroadcast({
+                title: `🎂 Happy Birthday ${memberName}!`,
+                body: `Wishing you a very Happy Birthday filled with joy, peace, and prosperity! 🎉`,
+                image: userImage,
+                type: 'birthday',
+                ref_id: String(bUser._id || bUser.id),
+                target_type: 'specific', // Send specifically to the user whose birthday it is
+                target_users: [bUser._id],
+                expires_at: endOfToday, // Disappears automatically when the day ends
+                tenantConn: tenantConnForCtx
+              })
+            );
           }
         } catch (bErr) {
           console.error(`[Scheduler Birthday Error in ${name}]:`, bErr.message);
@@ -270,11 +314,22 @@ const checkAndSendScheduledNotifications = async () => {
           }).lean();
 
           for (const aUser of anniversaryUsers) {
+            const claimedAUser = await User.findOneAndUpdate(
+              {
+                _id: aUser._id,
+                $or: [
+                  { anniversary_notification_year: { $ne: currentYear } },
+                  { anniversary_notification_year: { $exists: false } },
+                  { anniversary_notification_year: null }
+                ]
+              },
+              { $set: { anniversary_notification_year: currentYear } },
+              { new: true }
+            ).lean();
+            if (!claimedAUser) continue;
+
             const memberName = [aUser.first_name, aUser.middle_name, aUser.last_name].filter(Boolean).join(' ') || 'Member';
             console.log(`[Scheduler] 💐 Auto-sending Anniversary Wish specifically to "${memberName}" in DB [${name}]`);
-
-            // Mark as notified for current year
-            await User.updateOne({ _id: aUser._id }, { $set: { anniversary_notification_year: currentYear } });
 
             const fakeReq = {
               protocol: 'http',
@@ -283,16 +338,19 @@ const checkAndSendScheduledNotifications = async () => {
             };
             const userImage = aUser.image || aUser.profile_image ? publicUrl(fakeReq, aUser.image || aUser.profile_image) : '';
 
-            await createAndBroadcast({
-              title: `💐 Happy Wedding Anniversary ${memberName}!`,
-              body: `Warmest congratulations on your Wedding Anniversary! Wishing you endless love, happiness & togetherness. 🎊`,
-              image: userImage,
-              type: 'anniversary',
-              ref_id: String(aUser._id || aUser.id),
-              target_type: 'specific', // Send specifically to the user whose anniversary it is
-              target_users: [aUser._id],
-              expires_at: endOfToday // Disappears automatically when the day ends
-            });
+            await runInTenant(conn, () =>
+              createAndBroadcast({
+                title: `💐 Happy Wedding Anniversary ${memberName}!`,
+                body: `Warmest congratulations on your Wedding Anniversary! Wishing you endless love, happiness & togetherness. 🎊`,
+                image: userImage,
+                type: 'anniversary',
+                ref_id: String(aUser._id || aUser.id),
+                target_type: 'specific', // Send specifically to the user whose anniversary it is
+                target_users: [aUser._id],
+                expires_at: endOfToday, // Disappears automatically when the day ends
+                tenantConn: tenantConnForCtx
+              })
+            );
           }
         } catch (aErr) {
           console.error(`[Scheduler Anniversary Error in ${name}]:`, aErr.message);

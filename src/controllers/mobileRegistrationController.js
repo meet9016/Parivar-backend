@@ -192,12 +192,25 @@ const sendRegistrationStatusNotification = async ({
 
     let notifDoc = null;
     if (resolvedUserId) {
+      const regRefId = String(regRequest?._id || '');
+      if (regRefId) {
+        const recentDup = await Notification.findOne({
+          type: 'registration',
+          ref_id: regRefId,
+          title,
+          createdAt: { $gte: new Date(Date.now() - 60 * 1000) }
+        }).lean();
+        if (recentDup) {
+          return;
+        }
+      }
+
       notifDoc = await Notification.create({
         title,
         body,
         image: '',
         type: 'registration',
-        ref_id: String(regRequest?._id || ''),
+        ref_id: regRefId,
         target_type: 'specific',
         target_users: [resolvedUserId],
         date: new Date()
@@ -1805,27 +1818,31 @@ const approveRegistration = async (req, res) => {
       }
     }
 
+    const wasAlreadyApproved = regRequest.is_approved === true && regRequest.status === 'approved';
+
     // Update RegistrationRequest state
     regRequest.status = 'approved';
     regRequest.is_approved = true;
     regRequest.user_id = headUser._id;
     regRequest.member_id = headUser.member_id;
-    regRequest.approved_at = new Date();
-    regRequest.approved_by = req.user?._id || null;
+    regRequest.approved_at = regRequest.approved_at || new Date();
+    regRequest.approved_by = req.user?._id || regRequest.approved_by || null;
     regRequest.rejection_reason = '';
     regRequest.correction_remarks = '';
     await regRequest.save();
 
-    const memberFullName = `${headUser.first_name || ''} ${headUser.last_name || ''}`.trim();
-    await sendRegistrationStatusNotification({
-      regRequest,
-      user: headUser,
-      status: 'approved',
-      title: 'Registration Approved',
-      body: memberFullName
-        ? `Welcome ${memberFullName}! Your membership registration has been approved.`
-        : 'Your membership registration has been approved.'
-    });
+    if (!wasAlreadyApproved) {
+      const memberFullName = `${headUser.first_name || ''} ${headUser.last_name || ''}`.trim();
+      await sendRegistrationStatusNotification({
+        regRequest,
+        user: headUser,
+        status: 'approved',
+        title: 'Registration Approved',
+        body: memberFullName
+          ? `Welcome ${memberFullName}! Your membership registration has been approved.`
+          : 'Your membership registration has been approved.'
+      });
+    }
 
     return apiResponse(res, 200, 'Registration approved successfully! Transferred to active User directory.', {
       registration_id: regRequest._id,

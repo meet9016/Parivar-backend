@@ -3,6 +3,7 @@ const User = require('../models/userModels');
 const { apiResponse } = require('../utils/apiResponse');
 const { sendNotificationToAll, sendNotificationToUsers } = require('../utils/fcmHelper');
 const socketManager = require('../config/socket');
+const { tenantContext } = require('../utils/tenantContext');
 
 // Called internally when news/event is created with send_notification=true
 const createAndBroadcast = async ({ 
@@ -16,6 +17,27 @@ const createAndBroadcast = async ({
   target_users = [], 
   ...rest 
 }) => {
+  const { tenantConn: explicitTenantConn, ...extraRest } = rest;
+  const tenantConn = explicitTenantConn || tenantContext.getStore()?.tenantConn || null;
+
+  // Deduplication guard: prevent identical/duplicate broadcasts for the same item
+  const cleanRefId = ref_id ? String(ref_id).trim() : '';
+  if (cleanRefId) {
+    const dedupWindowMs = ['news', 'suvichar'].includes(type) ? 24 * 60 * 60 * 1000 : 2 * 60 * 1000;
+    const dedupQuery = {
+      type,
+      ref_id: cleanRefId,
+      createdAt: { $gte: new Date(Date.now() - dedupWindowMs) }
+    };
+    if (!['news', 'suvichar'].includes(type)) {
+      dedupQuery.title = title;
+    }
+    const existingNotif = await Notification.findOne(dedupQuery).lean();
+    if (existingNotif) {
+      return existingNotif;
+    }
+  }
+
   // Normalize target_users
   let cleanTargetUserIds = [];
   if (Array.isArray(target_users)) {
@@ -38,11 +60,11 @@ const createAndBroadcast = async ({
     body,
     image,
     type,
-    ref_id,
+    ref_id: cleanRefId,
     target_type: ['all', 'committee', 'specific'].includes(target_type) ? target_type : 'all',
     target_users: target_type === 'specific' ? cleanTargetUserIds : [],
     date: date ? new Date(date) : new Date(),
-    expires_at: rest.expires_at ? new Date(rest.expires_at) : null
+    expires_at: extraRest.expires_at ? new Date(extraRest.expires_at) : null
   };
 
   // Save notification record quickly
@@ -58,45 +80,53 @@ const createAndBroadcast = async ({
     target_type: notif.target_type,
     date: date || notif.createdAt,
     createdAt: notif.createdAt,
-    ...rest
+    ...extraRest
   };
 
   const fcmExtra = {
     type,
-    ref_id: String(ref_id || ''),
+    ref_id: String(cleanRefId || ''),
     date: String(date || notif.createdAt || ''),
     notification_id: String(notif._id),
-    ...rest
+    ...extraRest
   };
 
-  // Dispatch Socket.IO and FCM asynchronously in background (Non-blocking for fast API response)
-  setImmediate(async () => {
+  const dispatchAsync = async () => {
     try {
       const io = socketManager.getIO();
 
       if (notif.target_type === 'committee') {
-        const committeeMembers = await User.find({ is_committee: true }, '_id fcm_token').lean();
+        const committeeMembers = await User.find({ is_committee: true }, '_id').lean();
         const userIds = committeeMembers.map(m => m._id);
 
         userIds.forEach(uid => {
           io.to(`user_${uid}`).emit('new_notification', payload);
         });
 
-        sendNotificationToUsers(userIds, title, body, image, fcmExtra);
+        await sendNotificationToUsers(userIds, title, body, image, fcmExtra, tenantConn);
 
       } else if (notif.target_type === 'specific' && cleanTargetUserIds.length > 0) {
         cleanTargetUserIds.forEach(uid => {
           io.to(`user_${uid}`).emit('new_notification', payload);
         });
 
-        sendNotificationToUsers(cleanTargetUserIds, title, body, image, fcmExtra);
+        await sendNotificationToUsers(cleanTargetUserIds, title, body, image, fcmExtra, tenantConn);
 
       } else {
         io.to('broadcast').emit('new_notification', payload);
-        sendNotificationToAll(title, body, image, fcmExtra);
+        await sendNotificationToAll(title, body, image, fcmExtra, tenantConn);
       }
     } catch (err) {
       console.error('[Async Notification Dispatch Error]:', err.message);
+    }
+  };
+
+  // Dispatch Socket.IO and FCM asynchronously in background (Non-blocking for fast API response)
+  setImmediate(() => {
+    if (tenantConn) {
+      tenantContext.run({ tenantConn }, dispatchAsync);
+    } else {
+      dispatchAsync();
     }
   });
 

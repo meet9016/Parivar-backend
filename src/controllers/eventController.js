@@ -268,11 +268,21 @@ const getEventsList = async (req, res) => {
 const addEvent = async (req, res) => {
   try {
     const data = eventPayload(req);
+    const shouldSendNotification = req.body.send_notification !== 'false' && req.body.send_notification !== false;
+
+    // Prevent immediate duplicate reminder if event start_time is already due or within 5 minutes
+    if (shouldSendNotification) {
+      const startTimeMs = data.start_time ? new Date(data.start_time).getTime() : NaN;
+      if (Number.isNaN(startTimeMs) || startTimeMs <= Date.now() + 5 * 60 * 1000) {
+        data.reminder_sent = true;
+      }
+    }
+
     const event = new Event(data);
     await event.save();
 
     // Send push notification if requested
-    if (req.body.send_notification !== 'false' && req.body.send_notification !== false) {
+    if (shouldSendNotification) {
       const imageUrl = event.image ? publicUrl(req, event.image) : '';
       const eventDate = event.start_time || event.event_date || event.createdAt || '';
       const target_type = req.body.target_type || req.body.target_audience || 'all';

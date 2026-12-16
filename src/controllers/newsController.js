@@ -111,6 +111,11 @@ const getNewsById = async (req, res) => {
 const addNews = async (req, res) => {
     try {
         const data = newsPayload(req);
+        const shouldSendNotification = req.body.send_notification !== 'false' && req.body.send_notification !== false;
+
+        if (shouldSendNotification) {
+            data.reminder_sent = true;
+        }
 
         const news = new News({
             ...data
@@ -118,7 +123,7 @@ const addNews = async (req, res) => {
         await news.save();
 
         // Send notification if requested
-        if (req.body.send_notification !== 'false' && req.body.send_notification !== false) {
+        if (shouldSendNotification) {
             const imageUrl = news.image ? publicUrl(req, news.image) : '';
             const newsDate = news.date || news.cdate || news.createdAt || '';
             const target_type = req.body.target_type || req.body.target_audience || 'all';
