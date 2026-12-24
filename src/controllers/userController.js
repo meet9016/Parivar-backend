@@ -15,6 +15,7 @@ const { renderVafatCardHtml } = require('../templates/vafatCardTemplateService')
 const { generatePdfFromHtml, generateImageFromHtml, generateVafatCardPdf, synchronizedGeneratePdf } = require('../services/pdfService');
 const DiniTalim = require('../models/diniTalimModel');
 const Master = require('../models/masterModel');
+const Role = require('../models/roleModel');
 
 function resolveBaseUrl(req) {
   let base = '';
@@ -589,6 +590,41 @@ const mongooseQueryForUser = (id) => {
     return { _id: id };
   }
   return { $or: [{ member_id: String(id) }, { _id: id }] };
+};
+
+// Native collection lookup that matches both ObjectId and plain String _id values
+const findRawUserByAnyId = async (id) => {
+  if (!id || id === 'undefined' || id === 'null') {
+    return null;
+  }
+  const strId = String(id);
+  if (mongoose.isValidObjectId(strId)) {
+    const asObj = await User.collection.findOne({ _id: new mongoose.Types.ObjectId(strId) });
+    if (asObj) return asObj;
+  }
+  const asStr = await User.collection.findOne({ _id: strId });
+  if (asStr) return asStr;
+  return User.collection.findOne({ member_id: strId });
+};
+
+const populateRoleOnRawUser = async (rawUser) => {
+  if (!rawUser || !rawUser.role_id || (typeof rawUser.role_id === 'object' && rawUser.role_id.name)) {
+    return rawUser;
+  }
+  try {
+    const roleId = rawUser.role_id;
+    let roleDoc = null;
+    if (mongoose.isValidObjectId(roleId)) {
+      roleDoc = await Role.findById(roleId).lean();
+    }
+    if (!roleDoc) {
+      roleDoc = await Role.collection.findOne({ _id: String(roleId) });
+    }
+    rawUser.role_id = roleDoc || null;
+  } catch (_) {
+    rawUser.role_id = null;
+  }
+  return rawUser;
 };
 
 const getUsers = async (req, res) => {
@@ -1185,7 +1221,13 @@ const getUserById = async (req, res) => {
     if (!id || id === 'undefined' || id === 'null') return apiResponse(res, 400, 'User id is required');
 
     const query = mongooseQueryForUser(id);
-    const user = await User.findOne(query).populate('role_id');
+    let user = await User.findOne(query).populate('role_id');
+    if (!user) {
+      const rawUser = await findRawUserByAnyId(id);
+      if (rawUser) {
+        user = await populateRoleOnRawUser(rawUser);
+      }
+    }
     if (!user) return apiResponse(res, 404, 'User not found');
 
     const formatted = {
@@ -1679,7 +1721,7 @@ const updateUser = async (req, res) => {
 const deleteUser = async (req, res) => {
   try {
     const { id } = req.params;
-    const user = await User.findById(id);
+    const user = await findRawUserByAnyId(id);
     if (!user) {
       return apiResponse(res, 404, 'User not found');
     }
@@ -1690,7 +1732,7 @@ const deleteUser = async (req, res) => {
       deleteFileFromExternalService(userImage).catch(() => { });
     }
 
-    // 2. Cascade delete all family members under this head
+    // 2. Cascade delete all family members under this head (supports both ObjectId and String _id)
     const childConditions = [
       { 'family_head.id': user._id },
       { 'family_head.id': String(user._id) },
@@ -1701,10 +1743,10 @@ const deleteUser = async (req, res) => {
       childConditions.push({ parent_member_id: String(user.member_id) });
     }
 
-    const linkedMembers = await User.find({
+    const linkedMembers = await User.collection.find({
       _id: { $ne: user._id },
       $or: childConditions
-    });
+    }).toArray();
 
     for (const m of linkedMembers) {
       const img = m.image || m.profile_image || '';
@@ -1715,11 +1757,11 @@ const deleteUser = async (req, res) => {
 
     if (linkedMembers.length > 0) {
       const linkedIds = linkedMembers.map(m => m._id);
-      await User.deleteMany({ _id: { $in: linkedIds } });
+      await User.collection.deleteMany({ _id: { $in: linkedIds } });
     }
 
-    // 3. Delete the head user
-    await User.deleteOne({ _id: id });
+    // 3. Delete the head user using exact native _id type
+    await User.collection.deleteOne({ _id: user._id });
     return apiResponse(res, 200, 'User and all linked family members deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting user', { error: error.message });
@@ -1732,8 +1774,17 @@ const bulkUpdateUsers = async (req, res) => {
     if (!userIds || !Array.isArray(userIds)) {
       return apiResponse(res, 400, 'userIds array is required');
     }
-    await User.updateMany(
-      { _id: { $in: userIds } },
+    const expandedIds = [];
+    for (const rawId of userIds) {
+      if (rawId === null || rawId === undefined) continue;
+      const strId = String(rawId);
+      expandedIds.push(strId);
+      if (mongoose.isValidObjectId(strId)) {
+        expandedIds.push(new mongoose.Types.ObjectId(strId));
+      }
+    }
+    await User.collection.updateMany(
+      { _id: { $in: expandedIds } },
       { $set: { status: Number(status) } }
     );
     return apiResponse(res, 200, 'Users updated successfully');

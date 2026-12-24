@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const User = require('../models/userModels');
 const CommitteeMember = require('../models/committeeMemberModel');
+const Role = require('../models/roleModel');
 const { ALL_PERMISSION_KEYS } = require('../config/permissions');
 const { JWT_SECRET } = require('../config/authConfig');
 
@@ -57,6 +58,31 @@ const getActiveCommitteeModel = (req) => {
   return CommitteeMember;
 };
 
+const populateRoleIfNeeded = async (conn, doc) => {
+  if (!doc || !doc.role_id || typeof doc.role_id === 'object' && doc.role_id.name) {
+    return doc;
+  }
+  try {
+    const RoleModel = conn.models.Role || conn.model('Role', Role.schema);
+    const roleId = doc.role_id;
+    let roleDoc = null;
+    if (mongoose.isValidObjectId(roleId)) {
+      roleDoc = await RoleModel.findById(roleId).lean();
+    }
+    if (!roleDoc) {
+      roleDoc = await RoleModel.collection.findOne({ _id: String(roleId) });
+    }
+    if (roleDoc) {
+      doc.role_id = roleDoc;
+    } else {
+      doc.role_id = null;
+    }
+  } catch (_) {
+    doc.role_id = null;
+  }
+  return doc;
+};
+
 const findUserInConnection = async (conn, decoded) => {
   if (!conn) return null;
   const UserModel = conn.models.User || conn.model('User', User.schema);
@@ -75,7 +101,25 @@ const findUserInConnection = async (conn, decoded) => {
     }
   }
 
+  // Fallback for documents whose _id is stored as a plain String instead of ObjectId
   if (userId) {
+    const rawUser = await UserModel.collection.findOne(
+      { _id: String(userId) },
+      { projection: { password: 0 } }
+    );
+    if (rawUser) {
+      return populateRoleIfNeeded(conn, rawUser);
+    }
+
+    const rawCm = await CMModel.collection.findOne(
+      { _id: String(userId) },
+      { projection: { password: 0 } }
+    );
+    if (rawCm) {
+      rawCm.is_committee = true;
+      return populateRoleIfNeeded(conn, rawCm);
+    }
+
     const user = await UserModel.findOne({ member_id: String(userId) }).select('-password').populate('role_id');
     if (user) return user;
   }
