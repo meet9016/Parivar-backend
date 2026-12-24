@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const GalleryCategory = require('../models/galleryCategoryModel');
 const Banner = require('../models/bannerModel');
 const BusinessCategory = require('../models/businessCategoryModel');
@@ -48,7 +49,15 @@ const deleteContent = (Model, label,) => async (req, res) => {
   try {
     const existing = await findById(Model, req.params.id);
     if (!existing) return apiResponse(res, 404, `${label} not found`);
+    const snapshot = existing.toObject ? existing.toObject() : existing;
     await existing.deleteOne();
+    await logDeleteActivity({
+      req,
+      module: label,
+      recordId: existing._id,
+      recordName: snapshot.title || snapshot.name || snapshot.label || snapshot.category || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, `${label} deleted successfully`);
   } catch (error) {
     return apiResponse(res, 500, `Error deleting ${label.toLowerCase()}`, { error: error.message });
@@ -114,6 +123,15 @@ const saveContent = (Model, payloadBuilder, formatter, label, prefix) => async (
       doc.set('status', Number(req.body.status));
     }
     await doc.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: label,
+        recordId: doc._id,
+        recordName: doc.title || doc.name || doc.label || doc.category || '',
+        changedFields: Object.keys(req.body || {})
+      });
+    }
     return apiResponse(res, existing ? 200 : 201, `${label} saved successfully`, formatter(req, doc.toObject()));
   } catch (error) {
     return apiResponse(res, 500, `Error saving ${label.toLowerCase()}`, { error: error.message });
@@ -422,6 +440,15 @@ const saveMaster = async (req, res) => {
       doc.set('status', Number(req.body.status));
     }
     await doc.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: `Master (${type})`,
+        recordId: doc._id,
+        recordName: doc.name || doc.title || doc.label || doc.value || '',
+        changedFields: Object.keys(req.body || {})
+      });
+    }
     return apiResponse(res, existing ? 200 : 201, 'Master data saved successfully', formatMaster(req, type, doc.toObject(), config));
   } catch (error) {
     return apiResponse(res, 500, 'Error saving master data', { error: error.message });
@@ -435,7 +462,15 @@ const deleteMaster = async (req, res) => {
     if (!config) return apiResponse(res, 404, 'Master type not found');
     const existing = await findById(config.Model, req.params.id);
     if (!existing) return apiResponse(res, 404, 'Master data not found');
+    const snapshot = existing.toObject ? existing.toObject() : existing;
     await existing.deleteOne();
+    await logDeleteActivity({
+      req,
+      module: `Master (${type})`,
+      recordId: existing._id,
+      recordName: snapshot.name || snapshot.title || snapshot.label || snapshot.value || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Master data deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting master data', { error: error.message });

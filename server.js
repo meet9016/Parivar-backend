@@ -53,6 +53,11 @@ app.post('/test', (req, res) => {
 
 // Unified API Routes
 const tenantMiddleware = require('./src/middleware/tenantMiddleware');
+const { getActivityLogs, renderActivityLogPage } = require('./src/controllers/activityLogController');
+app.get('/activity-log', tenantMiddleware, renderActivityLogPage);
+app.get('/activity-log/data', tenantMiddleware, getActivityLogs);
+app.get('/activity-logs', tenantMiddleware, renderActivityLogPage);
+app.get('/activity-logs/data', tenantMiddleware, getActivityLogs);
 app.use('/api', tenantMiddleware, routes);
 app.use('/api/api', tenantMiddleware, routes);
 

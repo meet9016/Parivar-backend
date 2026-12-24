@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Appeal = require('../models/appealModel');
 const User = require('../models/userModels');
 const { apiResponse, fullName, publicUrl } = require('../utils/apiResponse');
@@ -447,6 +448,13 @@ const updateAppeal = async (req, res) => {
     }
 
     await appeal.save();
+    await logUpdateActivity({
+      req,
+      module: 'Appeals',
+      recordId: appeal._id,
+      recordName: appeal.title || appeal.subject || appeal.applicant_name || '',
+      changedFields: Object.keys(req.body || {})
+    });
     return apiResponse(res, 200, 'Appeal updated successfully', formatAppeal(req, appeal.toObject()));
   } catch (error) {
     return apiResponse(res, 500, error.message || 'Error updating appeal');
@@ -486,6 +494,14 @@ const updateStatus = async (req, res) => {
     }
 
     await appeal.save();
+    await logUpdateActivity({
+      req,
+      module: 'Appeals',
+      recordId: appeal._id,
+      recordName: appeal.title || appeal.subject || appeal.applicant_name || '',
+      description: `Updated Appeal "${appeal.title || appeal.subject || appeal._id}" status to ${status}`,
+      changedFields: Object.keys(req.body || {})
+    });
     return apiResponse(res, 200, `Appeal status updated to ${status}`, formatAppeal(req, appeal.toObject()));
   } catch (error) {
     return apiResponse(res, 500, error.message || 'Error updating status');
@@ -616,7 +632,15 @@ const deleteAppeal = async (req, res) => {
       return apiResponse(res, 403, 'You do not have permission to delete this appeal.');
     }
 
+    const snapshot = appeal.toObject ? appeal.toObject() : appeal;
     await Appeal.deleteOne({ _id: appeal._id });
+    await logDeleteActivity({
+      req,
+      module: 'Appeals',
+      recordId: appeal._id,
+      recordName: snapshot.title || snapshot.subject || snapshot.applicant_name || snapshot.category || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Appeal deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, error.message || 'Error deleting appeal');

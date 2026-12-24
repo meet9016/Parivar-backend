@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const GalleryCategory = require('../models/galleryCategoryModel');
 const { apiResponse } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -78,6 +79,15 @@ const saveCategory = async (req, res) => {
     const doc = existing || new GalleryCategory();
     doc.category = categoryText;
     await doc.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Gallery Categories',
+        recordId: doc._id,
+        recordName: doc.category || '',
+        changedFields: Object.keys(req.body || {})
+      });
+    }
 
     return apiResponse(res, existing ? 200 : 201, 'Gallery category saved successfully', formatCategory(doc.toObject()));
   } catch (error) {
@@ -98,7 +108,15 @@ const deleteCategory = async (req, res) => {
       ...idQuery(req.params.id)
     });
     if (!existing) return apiResponse(res, 404, 'Gallery category not found');
+    const snapshot = existing.toObject ? existing.toObject() : existing;
     await existing.deleteOne();
+    await logDeleteActivity({
+      req,
+      module: 'Gallery Categories',
+      recordId: existing._id,
+      recordName: snapshot.name || snapshot.title || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Gallery category deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting gallery category', { error: error.message });

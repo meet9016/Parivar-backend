@@ -1,4 +1,5 @@
 const Mandal = require('../models/mandalModel');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const MandalContribution = require('../models/mandalContributionModel');
 const MandalExpense = require('../models/mandalExpenseModel');
 const User = require('../models/userModels');
@@ -209,6 +210,13 @@ exports.updateMandalSetup = async (req, res) => {
     }
 
     await mandal.save();
+    await logUpdateActivity({
+      req,
+      module: 'Mandals',
+      recordId: mandal._id,
+      recordName: mandal.name || mandal.title || '',
+      changedFields: Object.keys(req.body || {})
+    });
     return apiResponse(res, 200, 'Mandal setup updated successfully', mandal);
   } catch (error) {
     console.error('Error in updateMandalSetup:', error);
@@ -234,6 +242,14 @@ exports.deleteMandal = async (req, res) => {
 
     await MandalContribution.deleteMany({ mandal_id: mandalId });
     await MandalExpense.deleteMany({ mandal_id: mandalId });
+
+    await logDeleteActivity({
+      req,
+      module: 'Mandals',
+      recordId: mandal._id,
+      recordName: mandal.name || mandal.title || '',
+      deletedData: mandal
+    });
 
     return apiResponse(res, 200, 'Mandal deleted successfully');
   } catch (error) {

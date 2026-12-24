@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Expense = require('../models/expenseModel');
 const { apiResponse } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -128,6 +129,16 @@ const adminSaveExpense = async (req, res) => {
       }
     }
 
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Expenses',
+        recordId: expense._id,
+        recordName: [expense.expense_category_name || expense.description, expense.amount ? `₹${expense.amount}` : ''].filter(Boolean).join(' - '),
+        changedFields: Object.keys(req.body || {})
+      });
+    }
+
     return res.status(existing ? 200 : 201).json({
       status: existing ? 200 : 201,
       message: `Expense ${existing ? 'updated' : 'saved'} successfully`,
@@ -166,6 +177,7 @@ const adminDeleteExpense = async (req, res) => {
       return res.status(400).json({ status: 400, message: 'Invalid expense ID', data: [] });
     }
 
+    const existing = await Expense.findOne({ _id: id }).lean().catch(() => null);
     const result = await Expense.deleteOne({ _id: id });
 
     if (result.deletedCount === 0) {
@@ -175,6 +187,14 @@ const adminDeleteExpense = async (req, res) => {
         data: []
       });
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Expenses',
+      recordId: existing?._id || id,
+      recordName: [existing?.title || existing?.name || existing?.category, existing?.amount ? `₹${existing.amount}` : ''].filter(Boolean).join(' - '),
+      deletedData: existing
+    });
 
     return res.status(200).json({
       status: 200,

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const BankDetail = require('../models/bankDetailModel');
 const { apiResponse } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -106,6 +107,15 @@ const saveBankDetail = async (req, res) => {
 
     bankDetail.set(updateFields);
     await bankDetail.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Bank Details',
+        recordId: bankDetail._id,
+        recordName: bankDetail.bank_name || bankDetail.account_name || bankDetail.account_number || '',
+        changedFields: Object.keys(updateFields)
+      });
+    }
 
     return res.status(existing ? 200 : 201).json({
       status: existing ? 200 : 201,
@@ -134,10 +144,18 @@ const deleteBankDetail = async (req, res) => {
     if (mongoose.isValidObjectId(id)) {
       orConditions.push({ _id: id });
     }
+    const existing = await BankDetail.findOne({ $or: orConditions }).lean().catch(() => null);
     const result = await BankDetail.deleteOne({ $or: orConditions });
     if (result.deletedCount === 0) {
       return res.status(404).json({ status: 404, message: 'Bank Detail not found', data: [] });
     }
+    await logDeleteActivity({
+      req,
+      module: 'Bank Details',
+      recordId: existing?._id || id,
+      recordName: existing?.bank_name || existing?.account_holder_name || existing?.account_number || '',
+      deletedData: existing
+    });
     return res.status(200).json({ status: 200, message: 'Bank Detail deleted successfully', data: [] });
   } catch (error) {
     return res.status(500).json({ status: 500, message: 'Error deleting bank detail', data: [], error: error.message });

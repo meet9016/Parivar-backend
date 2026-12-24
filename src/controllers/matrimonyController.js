@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Matrimony = require('../models/matrimonyModel');
 const { apiResponse, publicUrl, fullName } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -297,6 +298,13 @@ const updateMatrimony = async (req, res) => {
     }
 
     await matrimony.save();
+    await logUpdateActivity({
+      req,
+      module: 'Matrimonies',
+      recordId: matrimony._id,
+      recordName: matrimony.full_name || '',
+      changedFields: Object.keys(updates || {})
+    });
     return apiResponse(res, 200, 'Matrimony record updated successfully', {
       id: matrimony.id || String(matrimony._id),
       full_name: matrimony.full_name,
@@ -335,11 +343,20 @@ const deleteMatrimony = async (req, res) => {
       orConditions.push({ _id: id });
     }
 
+    const existing = await Matrimony.findOne({ $or: orConditions }).lean().catch(() => null);
     const result = await Matrimony.deleteOne({ $or: orConditions });
 
     if (result.deletedCount === 0) {
       return apiResponse(res, 404, 'Matrimony record not found');
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Matrimonies',
+      recordId: existing?._id || id,
+      recordName: existing?.name || [existing?.first_name, existing?.last_name].filter(Boolean).join(' ') || '',
+      deletedData: existing
+    });
 
     return apiResponse(res, 200, 'Matrimony record deleted successfully');
   } catch (error) {

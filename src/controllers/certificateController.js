@@ -1,4 +1,5 @@
 const path = require('path');
+const { logDeleteActivity } = require('../utils/activityLogger');
 const fs = require('fs');
 const Certificate = require('../models/certificateModel');
 const { apiResponse } = require('../utils/apiResponse');
@@ -242,6 +243,15 @@ exports.deleteCertificateRecord = async (req, res) => {
         deletedAt: new Date(),
         deletedBy: req.user?._id || null,
       }
+    });
+
+    const snapshot = existing.toObject ? existing.toObject() : existing;
+    await logDeleteActivity({
+      req,
+      module: 'Certificates',
+      recordId: existing._id,
+      recordName: [snapshot.type, snapshot.certificateNumber, snapshot.primaryName].filter(Boolean).join(' - '),
+      deletedData: snapshot
     });
 
     return apiResponse(res, 200, 'Certificate record deleted successfully');

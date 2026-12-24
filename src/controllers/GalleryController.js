@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Gallery = require('../models/galleryModel');
 
 const { apiResponse, publicUrl } = require('../utils/apiResponse');
@@ -161,6 +162,15 @@ const saveGallery = async (req, res) => {
 
 
     await doc.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Gallery',
+        recordId: doc._id,
+        recordName: doc.title || doc.category || doc.name || '',
+        changedFields: Object.keys(req.body || {})
+      });
+    }
     return apiResponse(res, existing ? 200 : 201, 'Gallery saved successfully', formatGallery(req, doc.toObject()));
   } catch (error) {
     return apiResponse(res, 500, 'Error saving gallery', { error: error.message });
@@ -171,7 +181,15 @@ const deleteGallery = async (req, res) => {
   try {
     const existing = await findById(Gallery, req.params.id);
     if (!existing) return apiResponse(res, 404, 'Gallery not found');
+    const snapshot = existing.toObject ? existing.toObject() : existing;
     await existing.deleteOne();
+    await logDeleteActivity({
+      req,
+      module: 'Gallery',
+      recordId: existing._id,
+      recordName: snapshot.title || snapshot.category || snapshot.name || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Gallery deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting gallery', { error: error.message });

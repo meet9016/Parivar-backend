@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { logDeleteActivity, logUpdateActivity, extractFullName } = require('../utils/activityLogger');
 const path = require('path');
 const User = require('../models/userModels');
 const mongoose = require('mongoose');
@@ -1542,6 +1543,13 @@ const updateUser = async (req, res) => {
     }
 
     if (Array.isArray(deletedMemberIds) && deletedMemberIds.length > 0) {
+      const membersToRemove = await User.find({
+        _id: { $in: deletedMemberIds },
+        $or: [
+          { 'family_head.id': user._id },
+          { 'family_head.id': String(user._id) }
+        ]
+      }).lean().catch(() => []);
       await User.deleteMany({
         _id: { $in: deletedMemberIds },
         $or: [
@@ -1549,6 +1557,16 @@ const updateUser = async (req, res) => {
           { 'family_head.id': String(user._id) }
         ]
       });
+      if (membersToRemove.length > 0) {
+        await logDeleteActivity({
+          req,
+          module: 'Members',
+          recordId: membersToRemove.map(m => String(m._id)).join(', '),
+          recordName: membersToRemove.map(m => extractFullName(m) || m.member_id || '').filter(Boolean).join(', '),
+          description: `Removed ${membersToRemove.length} linked family member(s) under ${extractFullName(user) || user.member_id}`,
+          deletedData: { count: membersToRemove.length, members: membersToRemove.map(m => ({ _id: m._id, member_id: m.member_id, name: extractFullName(m), email: m.email, number: m.number, relation: m.relation })) }
+        });
+      }
     }
 
     if (Array.isArray(membersList) && membersList.length > 0) {
@@ -1682,6 +1700,16 @@ const updateUser = async (req, res) => {
       }
     }
 
+    const updatedName = extractFullName(user) || user.email || user.number || String(user._id);
+    await logUpdateActivity({
+      req,
+      module: 'Members',
+      recordId: user._id,
+      recordName: updatedName,
+      description: `Edited Member "${updatedName}"`,
+      changedFields: Object.keys(req.body || {})
+    });
+
     return apiResponse(res, 200, 'User updated  ', {
       id: user._id,
       first_name: user.first_name,
@@ -1762,6 +1790,24 @@ const deleteUser = async (req, res) => {
 
     // 3. Delete the head user using exact native _id type
     await User.collection.deleteOne({ _id: user._id });
+
+    const linkedNames = linkedMembers.map(m => extractFullName(m) || m.member_id).filter(Boolean);
+    const headName = extractFullName(user) || user.email || user.number || String(user._id);
+    await logDeleteActivity({
+      req,
+      module: 'Members',
+      recordId: user._id,
+      recordName: headName,
+      description: linkedMembers.length > 0
+        ? `Deleted Member "${headName}" and ${linkedMembers.length} linked family member(s)`
+        : `Deleted Member "${headName}"`,
+      deletedData: {
+        ...user,
+        linked_deleted_count: linkedMembers.length,
+        linked_deleted_members: linkedNames
+      }
+    });
+
     return apiResponse(res, 200, 'User and all linked family members deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting user', { error: error.message });
@@ -1787,6 +1833,14 @@ const bulkUpdateUsers = async (req, res) => {
       { _id: { $in: expandedIds } },
       { $set: { status: Number(status) } }
     );
+    await logUpdateActivity({
+      req,
+      module: 'Members',
+      recordId: userIds.map(String).join(', '),
+      recordName: `${userIds.length} member(s)`,
+      description: `Bulk updated status to ${Number(status) === 1 ? 'Active' : 'Inactive'} for ${userIds.length} member(s)`,
+      changedFields: ['status']
+    });
     return apiResponse(res, 200, 'Users updated successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error updating users', { error: error.message });

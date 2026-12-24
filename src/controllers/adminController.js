@@ -265,7 +265,7 @@ const loginAdmin = async (req, res) => {
             tenant_code: tenantSlug
           };
 
-          return { token, user: userData, tenant_code: tenantSlug };
+          return { token, user: userData, tenant_code: tenantSlug, _conn: conn };
         }
       }
 
@@ -301,11 +301,16 @@ const loginAdmin = async (req, res) => {
             tenant_code: tenantSlug
           };
 
-          return { token, user: userData, tenant_code: tenantSlug };
+          return { token, user: userData, tenant_code: tenantSlug, _conn: conn };
         }
       }
 
       return null;
+    };
+
+    const respondWithLoginSuccess = async (result) => {
+      const { _conn, ...publicResult } = result;
+      return apiResponse(res, 200, 'Login successful', publicResult);
     };
 
     // 1. Primary/Direct Database Login (directly connects using MONGO_URI from .env)
@@ -314,7 +319,7 @@ const loginAdmin = async (req, res) => {
       return apiResponse(res, loginResult.errorStatus, loginResult.errorMessage);
     }
     if (loginResult) {
-      return apiResponse(res, 200, 'Login successful', loginResult);
+      return await respondWithLoginSuccess(loginResult);
     }
 
     // 2. If multi-tenant is enabled, check dynamic tenant connection
@@ -327,7 +332,7 @@ const loginAdmin = async (req, res) => {
           return apiResponse(res, loginResult.errorStatus, loginResult.errorMessage);
         }
         if (loginResult) {
-          return apiResponse(res, 200, 'Login successful', loginResult);
+          return await respondWithLoginSuccess(loginResult);
         }
       }
 
@@ -343,7 +348,7 @@ const loginAdmin = async (req, res) => {
             return apiResponse(res, loginResult.errorStatus, loginResult.errorMessage);
           }
           if (loginResult) {
-            return apiResponse(res, 200, 'Login successful', loginResult);
+            return await respondWithLoginSuccess(loginResult);
           }
         }
       } catch (err) {
@@ -534,6 +539,13 @@ const getStats = async (req, res) => {
     const membersBuckets = getBuckets(membersRange);
     const activityBuckets = getBuckets(activityRange);
 
+    const mainHeadQuery = {
+      $or: [
+        { familyHead: true },
+        { relation: 'Self' }
+      ]
+    };
+
     const [
       initialStats,
       businessCategoryCounts,
@@ -569,7 +581,10 @@ const getStats = async (req, res) => {
         TJobVacancy.countDocuments({ status: 1, createdAt: { $gte: startOfLastMonth, $lt: startOfThisMonth } }),
         TJobVacancy.countDocuments({ status: 1, createdAt: { $gte: startOfThisMonth } }),
         TDonation.countDocuments({ createdAt: { $gte: startOfLastMonth, $lt: startOfThisMonth } }),
-        TDonation.countDocuments({ createdAt: { $gte: startOfThisMonth } })
+        TDonation.countDocuments({ createdAt: { $gte: startOfThisMonth } }),
+        TUser.countDocuments(mainHeadQuery),
+        TUser.countDocuments({ ...mainHeadQuery, createdAt: { $gte: startOfLastMonth, $lt: startOfThisMonth } }),
+        TUser.countDocuments({ ...mainHeadQuery, createdAt: { $gte: startOfThisMonth } })
       ]),
       // 2. Business Category Counts
       TBusiness.aggregate([
@@ -619,7 +634,8 @@ const getStats = async (req, res) => {
       lastMonthStudents, thisMonthStudents,
       lastMonthUpcomingEvents, thisMonthUpcomingEvents,
       lastMonthJobs, thisMonthJobs,
-      lastMonthDonations, thisMonthDonations
+      lastMonthDonations, thisMonthDonations,
+      mainHeadCount, lastMonthMainHeads, thisMonthMainHeads
     ] = initialStats;
 
     // Calculate percentage changes (This Month vs Last Month)
@@ -629,6 +645,7 @@ const getStats = async (req, res) => {
     };
 
     const usersGrowth = calcGrowth(thisMonthUsers, lastMonthUsers);
+    const mainHeadsGrowth = calcGrowth(thisMonthMainHeads, lastMonthMainHeads);
     const businessGrowth = calcGrowth(thisMonthBusinesses, lastMonthBusinesses);
     const postsGrowth = calcGrowth(thisMonthPosts, lastMonthPosts);
     const eventsGrowth = calcGrowth(thisMonthEvents, lastMonthEvents);
@@ -711,6 +728,8 @@ const getStats = async (req, res) => {
         posts: { total: totalActivityPosts, growth: postsGrowth },
         events: { total: totalActivityEvents, growth: eventsGrowth },
         members: { total: totalActivityMembers, growth: usersGrowth },
+        allMembers: { total: userCount, growth: usersGrowth },
+        mainHeads: { total: mainHeadCount, growth: mainHeadsGrowth },
         businesses: { total: totalActivityBusinesses, growth: businessGrowth },
         students: { total: studentCount, growth: studentsGrowth },
         upcomingEvents: { total: upcomingEventCount, growth: upcomingEventsGrowth },

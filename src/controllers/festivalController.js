@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Festival = require('../models/festivalModel');
 const { apiResponse, publicUrl } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -116,6 +117,15 @@ const saveFestival = async (req, res) => {
     }
     
     await doc.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Festivals',
+        recordId: doc._id,
+        recordName: doc.title || doc.name || '',
+        changedFields: Object.keys(req.body || {})
+      });
+    }
 
     return apiResponse(res, existing ? 200 : 201, 'Festival saved successfully', formatFestival(req, doc.toObject()));
   } catch (error) {
@@ -127,7 +137,15 @@ const deleteFestival = async (req, res) => {
   try {
     const existing = await findById(req.params.id, {});
     if (!existing) return apiResponse(res, 404, 'Festival not found');
+    const snapshot = existing.toObject ? existing.toObject() : existing;
     await existing.deleteOne();
+    await logDeleteActivity({
+      req,
+      module: 'Festivals',
+      recordId: existing._id,
+      recordName: snapshot.title || snapshot.name || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Festival deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting festival', { error: error.message });

@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity, extractFullName } = require('../utils/activityLogger');
 const { apiResponse, publicUrl } = require("../utils/apiResponse");
 const CommitteeMember = require('../models/committeeMemberModel');
 const queryHelper = require("../utils/queryHelper");
@@ -144,6 +145,14 @@ const updatecommitteeMember = async (req, res) => {
       return apiResponse(res, 404, 'Committee member not found');
     }
 
+    await logUpdateActivity({
+      req,
+      module: 'Committee Members',
+      recordId: committeeMember._id,
+      recordName: extractFullName(committeeMember) || committeeMember.email || committeeMember.number || '',
+      changedFields: Object.keys(updateData)
+    });
+
     return apiResponse(res, 200, 'Committee member updated successfully', committeeMember);
   } catch (error) {
     return apiResponse(res, 500, 'Error updating committee member', { error: error.message });
@@ -157,6 +166,14 @@ const deletecommitteeMember = async (req, res) => {
     if (!committeeMember) {
       return apiResponse(res, 404, 'Committee member not found');
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Committee Members',
+      recordId: committeeMember._id,
+      recordName: extractFullName(committeeMember) || committeeMember.email || committeeMember.number || '',
+      deletedData: committeeMember
+    });
 
     return apiResponse(res, 200, 'Committee member deleted successfully');
   } catch (error) {

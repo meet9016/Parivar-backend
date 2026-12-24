@@ -1,4 +1,5 @@
 const Business = require('../models/businessModel');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const BusinessCategory = require('../models/businessCategoryModel');
 const User = require('../models/userModels');
 const Country = require('../models/countryModel');
@@ -394,6 +395,13 @@ const addBusinessDetails = async (req, res) => {
       }).lean();
 
       const categoryName = category ? (category.business || category.name || '') : 'Community Enterprise';
+      await logUpdateActivity({
+        req,
+        module: 'Businesses',
+        recordId: business._id,
+        recordName: business.business_name || business.company_name || business.name || '',
+        changedFields: Object.keys(req.body || {})
+      });
       return apiResponse(res, 200, 'Business updated successfully', formatBusiness(req, business, categoryName));
     }
 
@@ -430,7 +438,15 @@ const deleteBusiness = async (req, res) => {
       return apiResponse(res, 404, 'Business not found');
     }
 
+    const snapshot = business.toObject ? business.toObject() : business;
     await Business.deleteOne({ _id: business._id });
+    await logDeleteActivity({
+      req,
+      module: 'Businesses',
+      recordId: business._id,
+      recordName: snapshot.business_name || snapshot.company_name || snapshot.name || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Business deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting business', { error: error.message });

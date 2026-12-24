@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const JobVacancy = require('../models/jobVacancy');
 const { apiResponse, fullName,publicUrl  } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -156,6 +157,13 @@ const postJobVacancy = async (req, res) => {
       }
 
       await existing.save();
+      await logUpdateActivity({
+        req,
+        module: 'Job Vacancies',
+        recordId: existing._id,
+        recordName: existing.title || existing.company_name || '',
+        changedFields: Object.keys(body || {})
+      });
       return apiResponse(res, 200, "Job Vacancy updated successfully", {
         ...existing.toObject(),
         image: publicUrl(req, existing.image || ''),
@@ -188,6 +196,13 @@ const deleteJobVacancy = async (req, res) => {
     const { id } = req.params;
     const jobVacancy = await JobVacancy.findOneAndDelete(buildIdQuery(id));
     if (!jobVacancy) return apiResponse(res, 404, "Job Vacancy not found");
+    await logDeleteActivity({
+      req,
+      module: 'Job Vacancies',
+      recordId: jobVacancy._id,
+      recordName: jobVacancy.job_title || jobVacancy.title || jobVacancy.company_name || '',
+      deletedData: jobVacancy
+    });
     return apiResponse(res, 200, "Job Vacancy deleted successfully");
   } catch (error) {
     return apiResponse(res, 500, "Failed to delete job vacancy", { error: error.message });
