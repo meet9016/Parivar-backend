@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Student = require('../models/studentModel');
 const { apiResponse, publicUrl } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -172,6 +173,13 @@ const updateStudent = async (req, res) => {
     if (status !== undefined) student.status = Number(status);
 
     await student.save();
+    await logUpdateActivity({
+      req,
+      module: 'Students',
+      recordId: student._id,
+      recordName: [student.student_name, student.surname].filter(Boolean).join(' '),
+      changedFields: Object.keys(req.body || {})
+    });
     return res.status(200).json({
       status: 200,
       message: 'Student updated successfully',
@@ -212,6 +220,7 @@ const deleteStudent = async (req, res) => {
       orConditions.push({ _id: id });
     }
     
+    const existing = await Student.findOne({ $or: orConditions }).lean().catch(() => null);
     const result = await Student.deleteOne({
       $or: orConditions
     });
@@ -223,6 +232,14 @@ const deleteStudent = async (req, res) => {
         data: []
       });
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Students',
+      recordId: existing?._id || id,
+      recordName: existing?.name || [existing?.first_name, existing?.last_name].filter(Boolean).join(' ') || '',
+      deletedData: existing
+    });
 
     return res.status(200).json({
       status: 200,

@@ -21,7 +21,9 @@ const PERMISSION_MODULES = [
   { key: 'masters', label: 'Masters' },
   { key: 'birthday', label: 'Birthdays' },
   { key: 'job-vacancy', label: 'Job Vacancies' },
-  { key: 'posts', label: 'Posts' }
+  { key: 'posts', label: 'Posts' },
+  { key: 'appeals', label: 'Appeal / Help Requests' },
+  { key: 'razorpay', label: 'Razorpay' }
 ];
 
 const PERMISSIONS = [
@@ -54,7 +56,9 @@ const LEGACY_PERMISSION_KEYS = [
   'settings.manage',
   'donations.manage',
   'expenses.manage',
-  'expense-category.manage'
+  'expense-category.manage',
+  'appeals.manage',
+  'razorpay.manage'
 ];
 
 const ALL_PERMISSION_KEYS = [

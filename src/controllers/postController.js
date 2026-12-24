@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Post = require('../models/postModel');
 const { apiResponse, fullName, publicUrl } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -135,6 +136,15 @@ const savePost = async (req, res) => {
 
     post.image = imageFromRequest(req, post.image);
     await post.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Posts',
+        recordId: post._id,
+        recordName: post.title || post.caption || '',
+        changedFields: Object.keys(req.body || {})
+      });
+    }
 
     return apiResponse(res, existing ? 200 : 201, 'Post saved successfully', {
       _id: post._id || String(post._id),
@@ -163,8 +173,17 @@ const deletePost = async (req, res) => {
     const query = { $or: orConditions };
     if (!isCommitteeOrAdmin) query['created_by.id'] = req.user?._id;
 
+    const existing = await Post.findOne(query).lean().catch(() => null);
     const result = await Post.deleteOne(query);
     if (result.deletedCount === 0) return apiResponse(res, 404, 'Post not found or unauthorized');
+
+    await logDeleteActivity({
+      req,
+      module: 'Posts',
+      recordId: existing?._id || id,
+      recordName: existing?.title || existing?.caption || '',
+      deletedData: existing
+    });
 
     return apiResponse(res, 200, 'Post deleted successfully');
   } catch (error) {

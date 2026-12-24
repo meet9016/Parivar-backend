@@ -41,7 +41,8 @@ const DEFAULT_PRAYER_TIMES = {
   azanOffsetMinutes: 25,
   jamatOffsetMinutes: 15,
   qazaOffsetMinutes: 15,
-  notificationsEnabled: true
+  notificationsEnabled: true,
+  notifications_enabled: true
 };
 
 const formatConfig = (req, config) => {
@@ -54,9 +55,14 @@ const formatConfig = (req, config) => {
 
   // Prayer Timetable formatting
   const rawPt = obj.prayerTimes ? (obj.prayerTimes.toObject ? obj.prayerTimes.toObject() : obj.prayerTimes) : {};
+  const isFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+  const isPtNotifEnabled = !isFalsy(rawPt.notificationsEnabled) && !isFalsy(rawPt.notifications_enabled) && !isFalsy(rawPt.enabled);
+
   obj.prayerTimes = {
     ...DEFAULT_PRAYER_TIMES,
     ...rawPt,
+    notificationsEnabled: isPtNotifEnabled,
+    notifications_enabled: isPtNotifEnabled,
     fajr: { ...DEFAULT_PRAYER_TIMES.fajr, ...(rawPt.fajr || {}) },
     zohr: { ...DEFAULT_PRAYER_TIMES.zohr, ...(rawPt.zohr || {}) },
     asr: { ...DEFAULT_PRAYER_TIMES.asr, ...(rawPt.asr || {}) },
@@ -109,6 +115,10 @@ const formatConfig = (req, config) => {
   delete obj.friday_push_time;
   delete obj.friday_push_enabled;
   delete obj.lastFridayPushDate;
+
+  const isGlobalNotifEnabled = !isFalsy(obj.notificationsEnabled) && !isFalsy(obj.notifications_enabled);
+  obj.notificationsEnabled = isGlobalNotifEnabled;
+  obj.notifications_enabled = isGlobalNotifEnabled;
 
   return obj;
 };
@@ -182,6 +192,14 @@ const updateConfig = async (req, res) => {
       config.set(updateData);
     }
 
+    if (req.body.notificationsEnabled !== undefined || req.body.notifications_enabled !== undefined) {
+      const rawVal = req.body.notificationsEnabled !== undefined ? req.body.notificationsEnabled : req.body.notifications_enabled;
+      const isFalsyVal = (v) => v === false || v === 'false' || v === 0 || v === '0';
+      const isEnabled = !isFalsyVal(rawVal);
+      config.notificationsEnabled = isEnabled;
+      config.notifications_enabled = isEnabled;
+    }
+
     if (req.body.android_app_link !== undefined || req.body.playstore_url !== undefined) {
       const androidLink = req.body.android_app_link !== undefined ? req.body.android_app_link : req.body.playstore_url;
       config.android_app_link = androidLink;
@@ -233,10 +251,35 @@ const updateConfig = async (req, res) => {
       if (req.body.prayerLogo) {
         pt.logo = req.body.prayerLogo;
       }
+      if (pt.notificationsEnabled !== undefined || pt.notifications_enabled !== undefined) {
+        const val = pt.notificationsEnabled !== undefined ? pt.notificationsEnabled : pt.notifications_enabled;
+        const isFalsyVal = (v) => v === false || v === 'false' || v === 0 || v === '0';
+        const isEnabled = !isFalsyVal(val);
+        pt.notificationsEnabled = isEnabled;
+        pt.notifications_enabled = isEnabled;
+      }
       config.prayerTimes = {
-        ...(config.prayerTimes || {}),
+        ...(config.prayerTimes ? (config.prayerTimes.toObject ? config.prayerTimes.toObject() : config.prayerTimes) : {}),
         ...pt
       };
+      if (pt.notificationsEnabled !== undefined) {
+        config.prayerTimes.notificationsEnabled = pt.notificationsEnabled;
+        config.prayerTimes.notifications_enabled = pt.notifications_enabled;
+      }
+            // Reset prayer alerts sent for today so modified times/offsets can trigger immediately
+      const kolkataFmt = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      });
+      const parts = kolkataFmt.formatToParts(new Date());
+      const partMap = {};
+      parts.forEach(p => { partMap[p.type] = p.value; });
+      const todayDateStr = `${partMap.year}-${partMap.month}-${partMap.day}`;
+
+// Preserved prayerAlertsSent tracking to prevent duplicate same-day alerts
+
       config.markModified('prayerTimes');
     } else if (req.body.prayerLogo) {
       if (!config.prayerTimes) config.prayerTimes = {};
@@ -263,6 +306,15 @@ const testScheduledPush = async (req, res) => {
     const { createAndBroadcast } = require('./notificationController');
     const now = new Date();
 
+    const isGlobalFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+    if (config && (isGlobalFalsy(config.notificationsEnabled) || isGlobalFalsy(config.notifications_enabled))) {
+      return res.status(400).json({
+        status: 400,
+        message: 'Push Notifications are currently turned OFF in Branding & Info. Turn ON the switch to send notifications.',
+        error: 'notifications_disabled'
+      });
+    }
+
     if (day === 'friday') {
       const fridayKey = (config?.fridayPushKey || 'jummah_mubarak').trim();
       const fridayTime = formatTimeTo12Hour(config?.fridayPushTime || '10:00 AM');
@@ -285,7 +337,15 @@ const testScheduledPush = async (req, res) => {
         fridayPushTime: fridayTime
       });
     } else if (day === 'prayer' || prayer) {
-      if (config?.prayerTimes?.notificationsEnabled === false || config?.prayerTimes?.notifications_enabled === false) {
+      let reqPt = req.body.prayerTimes;
+      if (typeof reqPt === 'string') {
+        try { reqPt = JSON.parse(reqPt); } catch (_) { reqPt = null; }
+      }
+      const pt = (reqPt && typeof reqPt === 'object')
+        ? { ...(config?.prayerTimes ? (config.prayerTimes.toObject ? config.prayerTimes.toObject() : config.prayerTimes) : {}), ...reqPt }
+        : (config?.prayerTimes ? (config.prayerTimes.toObject ? config.prayerTimes.toObject() : config.prayerTimes) : null);
+      const isFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+      if (!pt || isFalsy(pt.notificationsEnabled) || isFalsy(pt.notifications_enabled) || isFalsy(pt.enabled)) {
         return res.status(400).json({
           status: 400,
           message: 'Prayer Push Notifications are currently turned OFF. Turn ON the switch to send notifications.',
@@ -301,32 +361,44 @@ const testScheduledPush = async (req, res) => {
         maghrib: 'મગરીબ',
         isha: 'ઈશા'
       };
-      const pName = config?.prayerTimes?.[pKey]?.name || prayerNames[pKey] || pKey;
+      const pName = pt?.[pKey]?.name || config?.prayerTimes?.[pKey]?.name || prayerNames[pKey] || pKey;
       let pTime = '05:26';
-      const azanOffset = parseInt(config?.prayerTimes?.azanOffsetMinutes || 25, 10);
-      const jamatOffset = parseInt(config?.prayerTimes?.jamatOffsetMinutes || 15, 10);
-      const qazaOffset = parseInt(config?.prayerTimes?.qazaOffsetMinutes || 15, 10);
+      const azanOffset = parseInt(pt?.azanOffsetMinutes ?? config?.prayerTimes?.azanOffsetMinutes ?? 25, 10);
+      const jamatOffset = parseInt(pt?.jamatOffsetMinutes ?? config?.prayerTimes?.jamatOffsetMinutes ?? 15, 10);
+      const qazaOffset = parseInt(pt?.qazaOffsetMinutes ?? config?.prayerTimes?.qazaOffsetMinutes ?? 15, 10);
 
       let leadMin = 25;
       let title = '';
       let body = '';
 
       if (aType === 'azan') {
-        pTime = config?.prayerTimes?.[pKey]?.azan || '05:26 AM';
+        pTime = pt?.[pKey]?.azan || config?.prayerTimes?.[pKey]?.azan || '05:26 AM';
         leadMin = azanOffset;
-        title = `${pName} અઝાન સમય - ${leadMin} મિનિટ બાકી`;
-        body = `${pName} નમાઝની અઝાનનો સમય ${pTime} છે. (${leadMin} મિનિટ બાકી)`;
+        title = leadMin === 0
+          ? `${pName} અઝાનનો સમય થયો છે`
+          : `${pName} અઝાન સમય - ${leadMin} મિનિટ બાકી`;
+        body = leadMin === 0
+          ? `${pName} નમાઝની અઝાનનો સમય ${pTime} થયો છે.`
+          : `${pName} નમાઝની અઝાનનો સમય ${pTime} છે. (${leadMin} મિનિટ બાકી)`;
       } else if (aType === 'jamat') {
-        pTime = config?.prayerTimes?.[pKey]?.jamat || '05:40 AM';
+        pTime = pt?.[pKey]?.jamat || config?.prayerTimes?.[pKey]?.jamat || '05:40 AM';
         leadMin = jamatOffset;
-        title = `${pName} જમાત સમય - ${leadMin} મિનિટ બાકી`;
-        body = `${pName} નમાઝની જમાતનો સમય ${pTime} છે. (${leadMin} મિનિટ બાકી)`;
+        title = leadMin === 0
+          ? `${pName} જમાતનો સમય થયો છે`
+          : `${pName} જમાત સમય - ${leadMin} મિનિટ બાકી`;
+        body = leadMin === 0
+          ? `${pName} નમાઝની જમાતનો સમય ${pTime} થયો છે.`
+          : `${pName} નમાઝની જમાતનો સમય ${pTime} છે. (${leadMin} મિનિટ બાકી)`;
       } else {
         // Qaza Alert
-        pTime = config?.prayerTimes?.[pKey]?.qaza || '06:42 AM';
+        pTime = pt?.[pKey]?.qaza || config?.prayerTimes?.[pKey]?.qaza || '06:42 AM';
         leadMin = qazaOffset;
-        title = `${pName} કઝા સમય - ${leadMin} મિનિટ બાકી`;
-        body = `${pName} નમાઝ કઝા થવામાં ${leadMin} મિનિટ બાકી છે (કઝા સમય: ${pTime}). જલદી નમાઝ અદા કરી લો.`;
+        title = leadMin === 0
+          ? `${pName} કઝાનો સમય થયો છે`
+          : `${pName} કઝા સમય - ${leadMin} મિનિટ બાકી`;
+        body = leadMin === 0
+          ? `${pName} નમાઝ કઝા થવાનો સમય ${pTime} થયો છે. જલદી નમાઝ અદા કરી લો.`
+          : `${pName} નમાઝ કઝા થવામાં ${leadMin} મિનિટ બાકી છે (કઝા સમય: ${pTime}). જલદી નમાઝ અદા કરી લો.`;
       }
 
       const alertKey = `${pKey}_${aType}`;

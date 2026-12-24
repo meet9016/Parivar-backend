@@ -1,49 +1,55 @@
 const axios = require('axios');
 const FormData = require('form-data');
 
-/**
- * Send OTP SMS via Digitalks Techno API.
- * @param {string|number} number - Recipient mobile number.
- * @param {string|number} otp - OTP code to send.
- * @returns {Promise<{success: boolean, data?: any, error?: string}>}
- */
+const DEFAULT_SMS_URL = 'https://sms.digitalkstechno.com/api/send';
+const DEFAULT_UNIQUE_ID = 'TPL-JZ62EB';
+const DEFAULT_TYPE = 'app';
+
 const sendSMS = async (number, otp) => {
   try {
-    const apiUrl = process.env.SMS_API_URL || 'https://sms.digitalkstechno.com/api/send';
-    const uniqueId = process.env.SMS_UNIQUE_ID || 'TPL-JZ62EB';
-    const type = process.env.SMS_TYPE || 'app';
+    const configuredUrl = (process.env.SMS_BASE_URL || '').trim();
+    const baseUrl =
+      configuredUrl && !configuredUrl.includes('smsgatewayhub.com')
+        ? configuredUrl
+        : DEFAULT_SMS_URL;
+    const uniqueId = (process.env.SMS_UNIQUE_ID || DEFAULT_UNIQUE_ID).trim();
+    const type = (process.env.SMS_TYPE || DEFAULT_TYPE).trim();
 
-    const mobile = String(number || '').replace(/\D/g, '');
+    const digits = String(number || '').replace(/\D/g, '');
+    const mobile = digits.length >= 10 ? digits.slice(-10) : String(number || '').trim();
+
     if (!mobile) {
-      console.error('[SMS ERROR] Mobile number is missing');
       return { success: false, error: 'Mobile number is required' };
     }
 
-    const form = new FormData();
-    form.append('unique_id', uniqueId);
-    form.append('number', mobile);
-    form.append('otp', String(otp ?? ''));
-    form.append('type', type);
+    const formData = new FormData();
+    formData.append('unique_id', uniqueId);
+    formData.append('number', mobile);
+    formData.append('otp', String(otp ?? ''));
+    formData.append('type', type);
 
-    const response = await axios.post(apiUrl, form, {
-      headers: form.getHeaders(),
+    const response = await axios.post(baseUrl, formData, {
+      headers: {
+        ...formData.getHeaders()
+      },
       timeout: 20000
     });
 
     const data = response.data;
-    const isSuccess =
-      data &&
-      (data.status === true ||
-        data.status === 'true' ||
-        data.status === 'success' ||
-        data.success === true ||
-        (data.status === undefined && data.success === undefined && response.status >= 200 && response.status < 300));
+    const statusText = typeof data?.status === 'string' ? data.status.toLowerCase() : '';
+    const isExplicitFailure =
+      data?.status === false ||
+      data?.success === false ||
+      statusText === 'error' ||
+      statusText === 'failed' ||
+      statusText === 'fail' ||
+      Boolean(data?.error);
 
-    if (isSuccess) {
+    if (!isExplicitFailure) {
       return { success: true, data };
     }
 
-    const errorMsg = (data && (data.message || data.error || data.ErrorMessage)) || 'Unknown API Error';
+    const errorMsg = data?.message || data?.error || 'Unknown API Error';
     console.error(`[SMS ERROR] Failed to send OTP: ${errorMsg}`);
     console.error('[SMS ERROR] API Response:', data);
     return { success: false, error: errorMsg };

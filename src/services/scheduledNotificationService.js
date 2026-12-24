@@ -10,6 +10,29 @@ let schedulerInterval = null;
 let isRunning = false;
 
 /**
+ * Returns year, month (1-12), day (1-31), weekday ('Mon'..'Sun'), dateStr, monthStr in Asia/Kolkata
+ */
+const getKolkataDateParts = (d = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    weekday: 'short'
+  }).formatToParts(d);
+  const map = {};
+  parts.forEach(p => { map[p.type] = p.value; });
+  return {
+    year: parseInt(map.year, 10),
+    month: parseInt(map.month, 10),
+    day: parseInt(map.day, 10),
+    weekday: map.weekday,
+    dateStr: `${map.year}-${String(map.month).padStart(2, '0')}-${String(map.day).padStart(2, '0')}`,
+    monthStr: `${map.year}-${String(map.month).padStart(2, '0')}`
+  };
+};
+
+/**
  * Checks all active database connections (default + tenants)
  * for events and news whose date/start_time has arrived and sends reminder notifications.
  */
@@ -48,6 +71,15 @@ const checkAndSendScheduledNotifications = async () => {
       if (!conn || conn.readyState !== 1) continue;
 
       await tenantContext.run({ tenantConn: conn }, async () => {
+        // Check if global notifications are enabled
+        try {
+          const cfg = await Config.findOne().lean();
+          const isFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+          if (cfg && (isFalsy(cfg.notificationsEnabled) || isFalsy(cfg.notifications_enabled))) {
+            return; // Skip all scheduled notifications when switch is OFF
+          }
+        } catch (_) {}
+
         const Event = conn.models.Event;
         const News = conn.models.News;
 
@@ -293,6 +325,175 @@ const checkAndSendScheduledNotifications = async () => {
         } catch (mandalErr) {
           console.error(`[Scheduler Mandal Overdue Error in ${name}]:`, mandalErr.message);
         }
+
+        // 4. Process Scheduled Death Remembrance Notifications to Family Head & Living Family Members
+        // Schedule:
+        // - Every Friday: Jummah Dua / Isaal-e-Sawab reminder (for first 1 year)
+        // - Monthly on same date: Masik Barsi reminder (e.g. 04/12, 04/01... for first 1 year)
+        // - Yearly on death anniversary: Annual Barsi reminder (e.g. 04/11/2027, 04/11/2028...)
+        // - Target audience: ONLY the living family members and the family head of the deceased person!
+        try {
+          const nowParts = getKolkataDateParts(now);
+
+          // Find all deceased members who have a valid death_date
+          const deceasedMembers = await User.find({
+            status: { $ne: 0 },
+            is_deceased: true,
+            death_date: { $exists: true, $ne: null }
+          }).lean();
+
+          for (const deceased of deceasedMembers) {
+            const deathDateObj = new Date(deceased.death_date);
+            if (isNaN(deathDateObj.getTime())) continue;
+
+            const deathParts = getKolkataDateParts(deathDateObj);
+
+            // Calculate days elapsed since death
+            const diffMs = now.getTime() - deathDateObj.getTime();
+            const daysSinceDeath = Math.floor(diffMs / (24 * 60 * 60 * 1000));
+
+            // Don't send recurring reminders on the exact day of death (day 0), as initial announcement was already broadcast
+            if (daysSinceDeath < 1) continue;
+
+            // Determine if today qualifies for any of the 3 notification types:
+            let notificationType = null; // 'barsi' | 'monthly' | 'friday'
+            let notifTitle = '';
+            let notifBody = '';
+            let updateField = {};
+
+            const isFemale = String(deceased.gender || '').toLowerCase() === 'female';
+            const titlePrefix = isFemale ? 'Marhuma (મરહૂમા)' : 'Marhum (મરહૂમ)';
+            const memberName = [deceased.first_name, deceased.middle_name, deceased.last_name].filter(Boolean).join(' ') || deceased.name || 'Family Member';
+
+            // Check 1: Annual Barsi (Same month & day, year > death year)
+            const isAnnualBarsi =
+              nowParts.month === deathParts.month &&
+              nowParts.day === deathParts.day &&
+              nowParts.year > deathParts.year;
+
+            if (isAnnualBarsi && deceased.last_death_barsi_year !== nowParts.year) {
+              const yearsCompleted = nowParts.year - deathParts.year;
+              notificationType = 'barsi';
+              notifTitle = `🕯️ વાર્ષિક બરસી (${yearsCompleted} Year Barsi) - ${titlePrefix} ${memberName}`;
+              notifBody = `આજે ${titlePrefix} ${memberName} ની ${yearsCompleted}મી વાર્ષિક વફાત તારીખ (Barsi) છે. અલ્લાહ પાક મરહૂમની મગફિરત ફરમાવે અને જન્નતુલ ફિરદોસમાં આલા મકામ આપે. આમીન.`;
+              updateField = { last_death_barsi_year: nowParts.year, death_notification_last_sent: now };
+            }
+
+            // Check 2: Monthly same date (Masik Barsi) within 1st year
+            // Runs from month 1 to month 11 (daysSinceDeath >= 25 && daysSinceDeath < 360)
+            if (!notificationType && daysSinceDeath >= 25 && daysSinceDeath < 360) {
+              const daysInMonth = new Date(nowParts.year, nowParts.month, 0).getDate();
+              const effectiveDeathDay = Math.min(deathParts.day, daysInMonth);
+
+              if (nowParts.day === effectiveDeathDay && deceased.last_death_monthly_month !== nowParts.monthStr) {
+                let monthsPassed = (nowParts.year - deathParts.year) * 12 + (nowParts.month - deathParts.month);
+                if (monthsPassed > 0 && monthsPassed < 12) {
+                  notificationType = 'monthly';
+                  notifTitle = `🕊️ માસિક વફાત સ્મરણ (${monthsPassed} મહિનો) - ${titlePrefix} ${memberName}`;
+                  notifBody = `આજે ${titlePrefix} ${memberName} ની માસિક વફાત તારીખ (Masik Barsi) છે. અલ્લાહ પાક મરહૂમની મગફિરત ફરમાવે અને તમામ ઘરવાળાઓને સબર આપે. ખાસ દુઆ કરશો.`;
+                  updateField = { last_death_monthly_month: nowParts.monthStr, death_notification_last_sent: now };
+                }
+              }
+            }
+
+            // Check 3: Every Friday (Jummah Isaal-e-Sawab reminder) within 1st year
+            if (!notificationType && daysSinceDeath >= 1 && daysSinceDeath < 365) {
+              if (nowParts.weekday === 'Fri' && deceased.last_death_friday_date !== nowParts.dateStr) {
+                notificationType = 'friday';
+                notifTitle = `🕊️ શુક્રવાર દુઆ - ${titlePrefix} ${memberName}`;
+                notifBody = `આજે પવિત્ર શુક્રવાર (Jummah) છે. મરહૂમ ${memberName} ની મગફિરત અને ઇસાલે સવાબ માટે ખાસ દુઆ-એ-મગફિરત કરશો.`;
+                updateField = { last_death_friday_date: nowParts.dateStr, death_notification_last_sent: now };
+              }
+            }
+
+            // If none of the 3 conditions are met today, skip
+            if (!notificationType) continue;
+
+            // Determine Family Head ID and living family members
+            const isHead = deceased.familyHead === true || deceased.relation === 'Self' || !deceased.family_head?.id;
+            const headId = isHead
+              ? deceased._id
+              : (deceased.family_head?.id || deceased.family_head?._id || deceased.parent_id);
+
+            if (!headId) continue;
+
+            const headIdStr = String(headId);
+            const headObjectId = mongoose.Types.ObjectId.isValid(headId) ? new mongoose.Types.ObjectId(headIdStr) : null;
+
+            const orConditions = [
+              { _id: headIdStr },
+              { 'family_head.id': headIdStr },
+              { 'family_head._id': headIdStr },
+              { parent_id: headIdStr }
+            ];
+            if (headObjectId) {
+              orConditions.push(
+                { _id: headObjectId },
+                { 'family_head.id': headObjectId },
+                { 'family_head._id': headObjectId },
+                { parent_id: headObjectId }
+              );
+            }
+            if (deceased.member_id) {
+              orConditions.push({ parent_member_id: deceased.member_id });
+            }
+            if (deceased.parent_member_id) {
+              orConditions.push(
+                { member_id: deceased.parent_member_id },
+                { parent_member_id: deceased.parent_member_id }
+              );
+            }
+
+            // Find ONLY living Family Head and living family members
+            const recipients = await User.find({
+              _id: { $ne: deceased._id },
+              status: { $ne: 0 },
+              is_deceased: { $ne: true },
+              $or: orConditions
+            }).select('_id first_name last_name gender village fcm_token fcm_tokens').lean();
+
+            if (!recipients || recipients.length === 0) continue;
+
+            // Atomic update to mark notification sent and prevent duplicate dispatch
+            const updateFilter = { _id: deceased._id };
+            if (updateField.last_death_barsi_year) updateFilter.last_death_barsi_year = { $ne: updateField.last_death_barsi_year };
+            if (updateField.last_death_monthly_month) updateFilter.last_death_monthly_month = { $ne: updateField.last_death_monthly_month };
+            if (updateField.last_death_friday_date) updateFilter.last_death_friday_date = { $ne: updateField.last_death_friday_date };
+
+            const updated = await User.findOneAndUpdate(
+              updateFilter,
+              {
+                $set: updateField,
+                $inc: { death_notification_count: 1 }
+              }
+            );
+
+            if (!updated) continue;
+
+            const recipientIds = recipients.map(r => String(r._id));
+            console.log(`[Scheduler] 🕊️ Auto-sending ${notificationType} death remembrance for "${memberName}" to ${recipientIds.length} family recipients in DB [${name}]`);
+
+            const fakeReq = {
+              protocol: 'http',
+              get: (header) => (header === 'host' ? 'localhost:5000' : ''),
+              tenantConn: conn
+            };
+            const userImage = deceased.image || deceased.profile_image ? publicUrl(fakeReq, deceased.image || deceased.profile_image) : '';
+
+            await createAndBroadcast({
+              title: notifTitle,
+              body: notifBody,
+              image: userImage,
+              type: 'death',
+              ref_id: String(deceased._id),
+              date: now,
+              target_type: 'specific',
+              target_users: recipientIds
+            });
+          }
+        } catch (deathErr) {
+          console.error(`[Scheduler Death Scheduled Error in ${name}]:`, deathErr.message);
+        }
       }
 
       // -------------------------------------------------------------
@@ -390,13 +591,16 @@ const checkAndSendScheduledNotifications = async () => {
           }
 
           // -------------------------------------------------------------
-          // 3. Daily Prayer Push Notifications (Azan -25m, Jamat -15m)
+          // 3. Daily Prayer Push Notifications (Azan, Jamat, Qaza with Advance Reminder Timing)
           // -------------------------------------------------------------
           try {
-            const pt = cfg.prayerTimes;
-            const isNotificationsOn = pt && pt.enabled !== false && pt.notificationsEnabled !== false && pt.notifications_enabled !== false;
+            const pt = cfg.prayerTimes ? (cfg.prayerTimes.toObject ? cfg.prayerTimes.toObject() : cfg.prayerTimes) : null;
+            const isFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+            const isNotificationsOff = !pt || isFalsy(pt.notificationsEnabled) || isFalsy(pt.notifications_enabled) || isFalsy(pt.enabled);
+            const isNotificationsOn = !isNotificationsOff;
             if (isNotificationsOn) {
-              const currentHour = parseInt(partMap.hour, 10);
+              let currentHour = parseInt(partMap.hour, 10);
+              if (currentHour === 24) currentHour = 0;
               const currentMinute = parseInt(partMap.minute, 10);
               const nowMinutes = currentHour * 60 + currentMinute;
 
@@ -410,8 +614,8 @@ const checkAndSendScheduledNotifications = async () => {
 
               const parsePrayerTimeToMinutes = (timeStr, defaultPeriod) => {
                 if (!timeStr) return null;
-                const trimmed = String(timeStr).trim();
-                const match = trimmed.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?$/i);
+                const trimmed = String(timeStr).replace(/[\u00A0\s]+/g, ' ').trim();
+                const match = trimmed.match(/^(\d{1,2}):(\d{1,2})\s*(AM|PM)?$/i);
                 if (!match) return null;
                 let h = parseInt(match[1], 10);
                 const m = parseInt(match[2], 10);
@@ -419,6 +623,10 @@ const checkAndSendScheduledNotifications = async () => {
                 if (!p) {
                   if (h < 12) p = defaultPeriod;
                   else p = 'PM';
+                }
+                // Handle common 12:xx AM typo for afternoon prayer (e.g. Zohr 12:45)
+                if (h === 12 && p === 'AM' && defaultPeriod === 'PM') {
+                  p = 'PM';
                 }
                 if (p === 'PM' && h < 12) h += 12;
                 if (p === 'AM' && h === 12) h = 0;
@@ -449,11 +657,11 @@ const checkAndSendScheduledNotifications = async () => {
                 const azanRaw = pData.azan || prayer.defaultAzan;
                 const azanMinutes = parsePrayerTimeToMinutes(azanRaw, prayer.period);
                 if (azanMinutes !== null) {
-                  const azanTargetMinutes = azanMinutes - azanOffset;
-                  const azanSentKey = `${prayer.key}_azan`;
+                  const azanTargetMinutes = (azanMinutes - azanOffset + 1440) % 1440;
+                  const azanSentKey = `${prayer.key}_azan_${azanRaw}_${azanOffset}m`;
 
                   if (!todaySent[azanSentKey]) {
-                    const diff = nowMinutes - azanTargetMinutes;
+                    const diff = (nowMinutes - azanTargetMinutes + 1440) % 1440;
                     if (diff >= 0 && diff <= 15) {
                       const alertKey = `${prayer.key}_azan`;
                       console.log(`[Scheduler] 🕌 [${name}] Auto-triggering Azan notification for "${pName}" at ${currentTimeStr} (Azan: ${azanRaw}, Key: [${alertKey}], ${azanOffset}m prior)`);
@@ -461,9 +669,16 @@ const checkAndSendScheduledNotifications = async () => {
                       todaySent[azanSentKey] = true;
                       alertsUpdated = true;
 
+                      const azanTitle = azanOffset === 0
+                        ? `${pName} અઝાનનો સમય થયો છે`
+                        : `${pName} અઝાન સમય - ${azanOffset} મિનિટ બાકી`;
+                      const azanBody = azanOffset === 0
+                        ? `${pName} નમાઝની અઝાનનો સમય ${azanRaw} થયો છે.`
+                        : `${pName} નમાઝની અઝાનનો સમય ${azanRaw} છે. (${azanOffset} મિનિટ બાકી)`;
+
                       await createAndBroadcast({
-                        title: `${pName} અઝાન સમય - ${azanOffset} મિનિટ બાકી`,
-                        body: `${pName} નમાઝની અઝાનનો સમય ${azanRaw} છે. (${azanOffset} મિનિટ બાકી)`,
+                        title: azanTitle,
+                        body: azanBody,
                         type: 'prayer_reminder',
                         target_type: 'all',
                         target_users: [],
@@ -485,11 +700,11 @@ const checkAndSendScheduledNotifications = async () => {
                 const jamatRaw = pData.jamat || prayer.defaultJamat;
                 const jamatMinutes = parsePrayerTimeToMinutes(jamatRaw, prayer.period);
                 if (jamatMinutes !== null) {
-                  const jamatTargetMinutes = jamatMinutes - jamatOffset;
-                  const jamatSentKey = `${prayer.key}_jamat`;
+                  const jamatTargetMinutes = (jamatMinutes - jamatOffset + 1440) % 1440;
+                  const jamatSentKey = `${prayer.key}_jamat_${jamatRaw}_${jamatOffset}m`;
 
                   if (!todaySent[jamatSentKey]) {
-                    const diff = nowMinutes - jamatTargetMinutes;
+                    const diff = (nowMinutes - jamatTargetMinutes + 1440) % 1440;
                     if (diff >= 0 && diff <= 15) {
                       const alertKey = `${prayer.key}_jamat`;
                       console.log(`[Scheduler] 🕌 [${name}] Auto-triggering Jamat notification for "${pName}" at ${currentTimeStr} (Jamat: ${jamatRaw}, Key: [${alertKey}], ${jamatOffset}m prior)`);
@@ -497,9 +712,16 @@ const checkAndSendScheduledNotifications = async () => {
                       todaySent[jamatSentKey] = true;
                       alertsUpdated = true;
 
+                      const jamatTitle = jamatOffset === 0
+                        ? `${pName} જમાતનો સમય થયો છે`
+                        : `${pName} જમાત સમય - ${jamatOffset} મિનિટ બાકી`;
+                      const jamatBody = jamatOffset === 0
+                        ? `${pName} નમાઝની જમાતનો સમય ${jamatRaw} થયો છે.`
+                        : `${pName} નમાઝની જમાતનો સમય ${jamatRaw} છે. (${jamatOffset} મિનિટ બાકી)`;
+
                       await createAndBroadcast({
-                        title: `${pName} જમાત સમય - ${jamatOffset} મિનિટ બાકી`,
-                        body: `${pName} નમાઝની જમાતનો સમય ${jamatRaw} છે. (${jamatOffset} મિનિટ બાકી)`,
+                        title: jamatTitle,
+                        body: jamatBody,
                         type: 'prayer_reminder',
                         target_type: 'all',
                         target_users: [],
@@ -521,11 +743,11 @@ const checkAndSendScheduledNotifications = async () => {
                 const qazaRaw = pData.qaza || prayer.defaultQaza;
                 const qazaMinutes = parsePrayerTimeToMinutes(qazaRaw, prayer.qazaPeriod || prayer.period);
                 if (qazaMinutes !== null) {
-                  const qazaTargetMinutes = qazaMinutes - qazaOffset;
-                  const qazaSentKey = `${prayer.key}_qaza`;
+                  const qazaTargetMinutes = (qazaMinutes - qazaOffset + 1440) % 1440;
+                  const qazaSentKey = `${prayer.key}_qaza_${qazaRaw}_${qazaOffset}m`;
 
                   if (!todaySent[qazaSentKey]) {
-                    const diff = nowMinutes - qazaTargetMinutes;
+                    const diff = (nowMinutes - qazaTargetMinutes + 1440) % 1440;
                     if (diff >= 0 && diff <= 15) {
                       const alertKey = `${prayer.key}_qaza`;
                       console.log(`[Scheduler] 🕌 [${name}] Auto-triggering Qaza notification for "${pName}" at ${currentTimeStr} (Qaza: ${qazaRaw}, Key: [${alertKey}], ${qazaOffset}m prior)`);
@@ -533,9 +755,16 @@ const checkAndSendScheduledNotifications = async () => {
                       todaySent[qazaSentKey] = true;
                       alertsUpdated = true;
 
+                      const qazaTitle = qazaOffset === 0
+                        ? `${pName} નમાઝ કઝા થઈ ગઈ છે`
+                        : `${pName} કઝા સમય - ${qazaOffset} મિનિટ બાકી`;
+                      const qazaBody = qazaOffset === 0
+                        ? `${pName} નમાઝનો સમય સમાપ્ત થયો છે (કઝા સમય: ${qazaRaw}).`
+                        : `${pName} નમાઝ કઝા થવામાં ${qazaOffset} મિનિટ બાકી છે (કઝા સમય: ${qazaRaw}). જલદી નમાઝ અદા કરી લો.`;
+
                       await createAndBroadcast({
-                        title: `${pName} કઝા સમય - ${qazaOffset} મિનિટ બાકી`,
-                        body: `${pName} નમાઝ કઝા થવામાં ${qazaOffset} મિનિટ બાકી છે (કઝા સમય: ${qazaRaw}). જલદી નમાઝ અદા કરી લો.`,
+                        title: qazaTitle,
+                        body: qazaBody,
                         type: 'prayer_reminder',
                         target_type: 'all',
                         target_users: [],
@@ -587,7 +816,7 @@ const checkAndSendScheduledNotifications = async () => {
 /**
  * Starts the recurring scheduler interval (e.g. checks every 1 minute)
  */
-const startScheduler = (intervalMs = 60 * 1000) => {
+const startScheduler = (intervalMs = 30 * 1000) => {
   if (schedulerInterval) {
     clearInterval(schedulerInterval);
   }

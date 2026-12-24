@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { logDeleteActivity, logUpdateActivity, extractFullName } = require('../utils/activityLogger');
 const path = require('path');
 const User = require('../models/userModels');
 const mongoose = require('mongoose');
@@ -8,13 +9,14 @@ const familyUtil = require('../utils/familyHelper');
 const jwt = require('jsonwebtoken');
 const { deleteFileFromExternalService } = require('../utils/fileUpload');
 const queryHelper = require('../utils/queryHelper');
-const { prepareFamilyFields, fullName } = require('../utils/familyHelper');
+const { prepareFamilyFields, fullName, areInSameFamily } = require('../utils/familyHelper');
 const XLSX = require('xlsx');
 const ExcelJS = require('exceljs');
 const { renderVafatCardHtml } = require('../templates/vafatCardTemplateService');
-const { generatePdfFromHtml, generateImageFromHtml, synchronizedGeneratePdf } = require('../services/pdfService');
+const { generatePdfFromHtml, generateImageFromHtml, generateVafatCardPdf, synchronizedGeneratePdf } = require('../services/pdfService');
 const DiniTalim = require('../models/diniTalimModel');
 const Master = require('../models/masterModel');
+const Role = require('../models/roleModel');
 
 function resolveBaseUrl(req) {
   let base = '';
@@ -35,11 +37,11 @@ function buildDeathDownloadUrl(userId, req, format = 'png') {
   const token = req?.query?.token || '';
   const tokenQuery = token ? `&token=${encodeURIComponent(token)}` : '';
 
-  const host = req?.headers?.['x-forwarded-host'] || req?.get?.('host') || '';
+  const host = req?.headers?.['x-forwarded-host'] || (typeof req?.get === 'function' ? req.get('host') : '') || '';
   const referer = req?.headers?.['referer'] || '';
   const isApiApi = (req?.originalUrl && req.originalUrl.includes('/api/api')) ||
-                    host.includes('parivar.me') ||
-                    referer.includes('parivar.me');
+    host.includes('parivar.me') ||
+    referer.includes('parivar.me');
 
   const prefix = isApiApi ? '/api/api' : '/api';
   return `${baseUrl}${prefix}/users/death/${userId}/download?format=${format}${tokenQuery}`;
@@ -216,13 +218,23 @@ const register = async (req, res) => {
 
     // Check if email is already registered in DB
     if (trimmedEmail) {
-      const existingUserByEmail = await User.findOne({ email: trimmedEmail });
-      if (existingUserByEmail) {
-        return res.status(400).json({
-          status: 400,
-          message: `Email ${trimmedEmail} is already registered with member "${existingUserByEmail.first_name} ${existingUserByEmail.last_name || ''}". Duplicate registration is not allowed.`,
-          error: 'Email already registered'
-        });
+      const existingUsersWithEmail = await User.find({ email: trimmedEmail });
+      if (existingUsersWithEmail.length > 0) {
+        let isSameFam = false;
+        if (family_head_id) {
+          const headUser = await User.findById(family_head_id);
+          if (headUser && existingUsersWithEmail.every(u => areInSameFamily(headUser, u))) {
+            isSameFam = true;
+          }
+        }
+        if (!isSameFam) {
+          const firstConflict = existingUsersWithEmail[0];
+          return res.status(400).json({
+            status: 400,
+            message: `Email ${trimmedEmail} is already registered with member "${firstConflict.first_name} ${firstConflict.last_name || ''}". Duplicate registration is not allowed.`,
+            error: 'Email already registered'
+          });
+        }
       }
     }
 
@@ -241,7 +253,7 @@ const register = async (req, res) => {
 
     if (Array.isArray(membersList) && membersList.length > 0) {
       const seenNumbers = new Set(trimmedNumber ? getNumberVariations(trimmedNumber) : []);
-      const seenEmails = new Set(trimmedEmail ? [trimmedEmail] : []);
+      const seenEmails = new Set(); // Members can share head's email
 
       for (const m of membersList) {
         if (!m.first_name || !m.first_name.trim()) continue;
@@ -272,22 +284,27 @@ const register = async (req, res) => {
         }
 
         if (mEmail) {
-          if (seenEmails.has(mEmail)) {
-            return res.status(400).json({
-              status: 400,
-              message: `Email ${mEmail} for member "${m.first_name}" is duplicated in this form submission.`,
-              error: 'Duplicate email in form'
-            });
-          }
-          seenEmails.add(mEmail);
+          const isHeadEmail = trimmedEmail && mEmail === trimmedEmail;
 
-          const existingMemberEmail = await User.findOne({ email: mEmail });
-          if (existingMemberEmail) {
-            return res.status(400).json({
-              status: 400,
-              message: `Email ${mEmail} for member "${m.first_name}" is already registered with member "${existingMemberEmail.first_name} ${existingMemberEmail.last_name || ''}". Duplicate registration is not allowed.`,
-              error: 'Email already registered'
-            });
+          // If NOT head's email, check for duplicate emails in this submission
+          if (!isHeadEmail) {
+            if (seenEmails.has(mEmail)) {
+              return res.status(400).json({
+                status: 400,
+                message: `Email ${mEmail} for member "${m.first_name}" is duplicated in this form submission.`,
+                error: 'Duplicate email in form'
+              });
+            }
+            seenEmails.add(mEmail);
+
+            const existingUsersWithEmail = await User.find({ email: mEmail });
+            if (existingUsersWithEmail.length > 0) {
+              return res.status(400).json({
+                status: 400,
+                message: `Email ${mEmail} for member "${m.first_name}" is already registered with member "${existingUsersWithEmail[0].first_name} ${existingUsersWithEmail[0].last_name || ''}". Duplicate registration is not allowed.`,
+                error: 'Email already registered'
+              });
+            }
           }
         }
       }
@@ -374,14 +391,14 @@ const register = async (req, res) => {
     const defaultRole = await Role.findOne({ name: 'UserRole' });
     if (defaultRole) {
       newUser.role_id = defaultRole._id;
-    // if (req.body.role_id && mongoose.isValidObjectId(req.body.role_id)) {
-    //   newUser.role_id = req.body.role_id;
-    // } else {
-    //   const Role = require('../models/roleModel');
-    //   const defaultRole = await Role.findOne({ name: 'UserRole' });
-    //   if (defaultRole) {
-    //     newUser.role_id = defaultRole._id;
-    //   }
+      // if (req.body.role_id && mongoose.isValidObjectId(req.body.role_id)) {
+      //   newUser.role_id = req.body.role_id;
+      // } else {
+      //   const Role = require('../models/roleModel');
+      //   const defaultRole = await Role.findOne({ name: 'UserRole' });
+      //   if (defaultRole) {
+      //     newUser.role_id = defaultRole._id;
+      //   }
     }
 
     await newUser.save();
@@ -393,8 +410,60 @@ const register = async (req, res) => {
       if (req.body.status === undefined) {
         newUser.status = 1;
       }
+      if (newUser.is_deceased) {
+        newUser.death_notification_active = true;
+        if (req.body.send_notification === true || req.body.send_notification === 'true') {
+          newUser.death_notification_last_sent = new Date();
+          newUser.death_notification_count = 1;
+          const regTargetType = req.body.target_type || req.body.target_audience || 'all';
+          let regTargetUsers = [];
+          const rawRegUsers = req.body.target_user_ids || req.body.target_users;
+          if (Array.isArray(rawRegUsers)) regTargetUsers = rawRegUsers.map(u => typeof u === 'object' ? (u.id || u._id || u) : u).filter(Boolean);
+          newUser.death_notification_target_type = regTargetType;
+          newUser.death_notification_target_users = regTargetUsers;
+        }
+      }
       await newUser.save();
     }
+
+    // Send Death / Vafat Push Notification if requested
+    if (newUser.is_deceased && (req.body.send_notification === true || req.body.send_notification === 'true')) {
+      try {
+        const isFemale = String(newUser.gender || '').toLowerCase() === 'female';
+        const titlePrefix = isFemale ? 'Marhuma' : 'Marhum';
+        const memberName = fullName(newUser) || `${newUser.first_name || ''} ${newUser.last_name || ''}`.trim() || 'Member';
+
+        const notifTitle = req.body.notification_title || `Vafat Samachar: ${titlePrefix} ${memberName}`;
+        let notifBody = req.body.notification_body || '';
+        if (!notifBody) {
+          notifBody = `${titlePrefix} ${memberName}${newUser.village ? ` (${newUser.village})` : ''} નું ઇન્તેકાલ થયેલ છે.`;
+          if (newUser.janaza_time || newUser.janaza_place) {
+            const janazaInfo = [newUser.janaza_time, newUser.janaza_place].filter(Boolean).join(' - ');
+            notifBody += ` જનાઝા નમાઝ: ${janazaInfo}.`;
+          }
+          notifBody += ` અલ્લાહ પાક મગફીરત ફરમાવે.`;
+        }
+
+        const target_type = req.body.target_type || req.body.target_audience || 'all';
+        const target_users = req.body.target_user_ids || req.body.target_users || [];
+        const imageUrl = newUser.image || newUser.profile_image ? publicUrl(req, newUser.image || newUser.profile_image) : '';
+
+        const { createAndBroadcast } = require('./notificationController');
+        createAndBroadcast({
+          title: notifTitle,
+          body: notifBody,
+          image: imageUrl,
+          type: 'death',
+          ref_id: String(newUser._id),
+          date: newUser.death_date || new Date(),
+          target_type,
+          target_users
+        }).catch(err => console.error('[Death Notification Error]:', err.message));
+      } catch (notifErr) {
+        console.error('[Death Notification Trigger Error]:', notifErr.message);
+      }
+    }
+
     if (typeof membersList === 'string') {
       try {
         membersList = JSON.parse(membersList);
@@ -522,6 +591,41 @@ const mongooseQueryForUser = (id) => {
     return { _id: id };
   }
   return { $or: [{ member_id: String(id) }, { _id: id }] };
+};
+
+// Native collection lookup that matches both ObjectId and plain String _id values
+const findRawUserByAnyId = async (id) => {
+  if (!id || id === 'undefined' || id === 'null') {
+    return null;
+  }
+  const strId = String(id);
+  if (mongoose.isValidObjectId(strId)) {
+    const asObj = await User.collection.findOne({ _id: new mongoose.Types.ObjectId(strId) });
+    if (asObj) return asObj;
+  }
+  const asStr = await User.collection.findOne({ _id: strId });
+  if (asStr) return asStr;
+  return User.collection.findOne({ member_id: strId });
+};
+
+const populateRoleOnRawUser = async (rawUser) => {
+  if (!rawUser || !rawUser.role_id || (typeof rawUser.role_id === 'object' && rawUser.role_id.name)) {
+    return rawUser;
+  }
+  try {
+    const roleId = rawUser.role_id;
+    let roleDoc = null;
+    if (mongoose.isValidObjectId(roleId)) {
+      roleDoc = await Role.findById(roleId).lean();
+    }
+    if (!roleDoc) {
+      roleDoc = await Role.collection.findOne({ _id: String(roleId) });
+    }
+    rawUser.role_id = roleDoc || null;
+  } catch (_) {
+    rawUser.role_id = null;
+  }
+  return rawUser;
 };
 
 const getUsers = async (req, res) => {
@@ -896,7 +1000,7 @@ const getUsers = async (req, res) => {
       baseQuery: query,
       searchFields: ['first_name', 'middle_name', 'last_name', 'number', 'email', 'village', 'family_head.name'],
       filterFields: ['gender', 'blood_group', 'is_committee', 'committee_role', 'role_id', 'status', 'familyHead'],
-      select: (birthday || anniversary) ? '_id first_name middle_name last_name number dob anniversary' : death ? '_id member_id first_name middle_name last_name number email dob gender village address profile_image image is_deceased death_date death_time death_place death_note janaza_date janaza_time janaza_place kabrastan islamic_date vaar ziyarat_date ziyarat_time ziyarat_place besnu_date besnu_time besnu_place relation familyHead family_head status' : '-password',
+      select: (birthday || anniversary) ? '_id first_name middle_name last_name number dob anniversary' : death ? '_id member_id first_name middle_name last_name number email dob gender village address profile_image image is_deceased death_date death_time death_place death_note janaza_date janaza_time janaza_place kabrastan islamic_date vaar ziyarat_date ziyarat_time ziyarat_place besnu_date besnu_time besnu_place relation familyHead family_head status death_notification_target_type death_notification_target_users death_notification_last_sent death_notification_active death_notification_count' : '-password',
       populate: (birthday || anniversary || death) ? '' : 'role_id',
       defaultSort: { createdAt: -1 },
       lean: false
@@ -985,6 +1089,11 @@ const getUsers = async (req, res) => {
           relation: u.relation || '',
           familyHead: Boolean(u.familyHead),
           family_head: u.family_head || null,
+          death_notification_target_type: u.death_notification_target_type || 'all',
+          death_notification_target_users: (u.death_notification_target_users || []).map(String),
+          death_notification_last_sent: u.death_notification_last_sent || null,
+          death_notification_active: Boolean(u.death_notification_active),
+          death_notification_count: Number(u.death_notification_count || 0),
           download_url: buildDeathDownloadUrl(u.id || String(u._id), req, 'png'),
           png_url: buildDeathDownloadUrl(u.id || String(u._id), req, 'png'),
           pdf_url: buildDeathDownloadUrl(u.id || String(u._id), req, 'pdf')
@@ -1113,7 +1222,13 @@ const getUserById = async (req, res) => {
     if (!id || id === 'undefined' || id === 'null') return apiResponse(res, 400, 'User id is required');
 
     const query = mongooseQueryForUser(id);
-    const user = await User.findOne(query).populate('role_id');
+    let user = await User.findOne(query).populate('role_id');
+    if (!user) {
+      const rawUser = await findRawUserByAnyId(id);
+      if (rawUser) {
+        user = await populateRoleOnRawUser(rawUser);
+      }
+    }
     if (!user) return apiResponse(res, 404, 'User not found');
 
     const formatted = {
@@ -1237,13 +1352,16 @@ const updateUser = async (req, res) => {
     if (first_name) user.first_name = first_name;
     if (middle_name !== undefined) user.middle_name = middle_name;
     if (last_name !== undefined) user.last_name = last_name;
+    const emailLower = email !== undefined ? (email ? email.toLowerCase().trim() : '') : (user.email ? user.email.toLowerCase().trim() : '');
     if (email !== undefined) {
-      const emailLower = email ? email.toLowerCase().trim() : '';
       if (emailLower && emailLower !== (user.email || '')) {
-        const existingEmail = await User.findOne({ email: emailLower, _id: { $ne: user._id } });
-        if (existingEmail) {
+        const existingUsers = await User.find({ email: emailLower, _id: { $ne: user._id } });
+        const conflictingUser = existingUsers.find(
+          otherUser => !areInSameFamily(user, otherUser, req.body.family_head_id)
+        );
+        if (conflictingUser) {
           return res.status(400).json({
-            message: `Email ${emailLower} is already registered with member "${existingEmail.first_name} ${existingEmail.last_name || ''}".`
+            message: `Email ${emailLower} is already registered with member "${conflictingUser.first_name} ${conflictingUser.last_name || ''}".`
           });
         }
       }
@@ -1308,7 +1426,28 @@ const updateUser = async (req, res) => {
       user.image = `/uploads/${req.file.filename}`;
     }
 
-    if (req.body.is_deceased !== undefined) user.is_deceased = req.body.is_deceased === true || req.body.is_deceased === 'true';
+    if (req.body.is_deceased !== undefined) {
+      const isDec = req.body.is_deceased === true || req.body.is_deceased === 'true';
+      user.is_deceased = isDec;
+      if (isDec) {
+        user.death_notification_active = true;
+        if (req.body.send_notification === true || req.body.send_notification === 'true') {
+          user.death_notification_last_sent = new Date();
+          user.death_notification_count = (user.death_notification_count || 0) + 1;
+          const upTargetType = req.body.target_type || req.body.target_audience || 'all';
+          let upTargetUsers = [];
+          const rawUpUsers = req.body.target_user_ids || req.body.target_users;
+          if (Array.isArray(rawUpUsers)) upTargetUsers = rawUpUsers.map(u => typeof u === 'object' ? (u.id || u._id || u) : u).filter(Boolean);
+          user.death_notification_target_type = upTargetType;
+          user.death_notification_target_users = upTargetUsers;
+        }
+      } else {
+        user.death_notification_active = false;
+      }
+    }
+    if (req.body.death_notification_active !== undefined) {
+      user.death_notification_active = req.body.death_notification_active === true || req.body.death_notification_active === 'true';
+    }
     if (req.body.death_date !== undefined) user.death_date = req.body.death_date ? new Date(req.body.death_date) : null;
     if (req.body.death_time !== undefined) user.death_time = req.body.death_time;
     if (req.body.death_place !== undefined) user.death_place = req.body.death_place;
@@ -1343,6 +1482,44 @@ const updateUser = async (req, res) => {
 
     await user.save();
 
+    // Send Death / Vafat Push Notification if requested
+    if (user.is_deceased && (req.body.send_notification === true || req.body.send_notification === 'true')) {
+      try {
+        const isFemale = String(user.gender || '').toLowerCase() === 'female';
+        const titlePrefix = isFemale ? 'Marhuma' : 'Marhum';
+        const memberName = fullName(user) || `${user.first_name || ''} ${user.last_name || ''}`.trim() || 'Member';
+
+        const notifTitle = req.body.notification_title || `Vafat Samachar: ${titlePrefix} ${memberName}`;
+        let notifBody = req.body.notification_body || '';
+        if (!notifBody) {
+          notifBody = `${titlePrefix} ${memberName}${user.village ? ` (${user.village})` : ''} નું ઇન્તેકાલ થયેલ છે.`;
+          if (user.janaza_time || user.janaza_place) {
+            const janazaInfo = [user.janaza_time, user.janaza_place].filter(Boolean).join(' - ');
+            notifBody += ` જનાઝા નમાઝ: ${janazaInfo}.`;
+          }
+          notifBody += ` અલ્લાહ પાક મગફીરત ફરમાવે.`;
+        }
+
+        const target_type = req.body.target_type || req.body.target_audience || 'all';
+        const target_users = req.body.target_user_ids || req.body.target_users || [];
+        const imageUrl = user.image || user.profile_image ? publicUrl(req, user.image || user.profile_image) : '';
+
+        const { createAndBroadcast } = require('./notificationController');
+        createAndBroadcast({
+          title: notifTitle,
+          body: notifBody,
+          image: imageUrl,
+          type: 'death',
+          ref_id: String(user._id),
+          date: user.death_date || new Date(),
+          target_type,
+          target_users
+        }).catch(err => console.error('[Death Notification Error]:', err.message));
+      } catch (notifErr) {
+        console.error('[Death Notification Trigger Error]:', notifErr.message);
+      }
+    }
+
     // Handle updating/creating/deleting child family members if passed
     let membersList = req.body.members;
     if (typeof membersList === 'string') {
@@ -1366,6 +1543,13 @@ const updateUser = async (req, res) => {
     }
 
     if (Array.isArray(deletedMemberIds) && deletedMemberIds.length > 0) {
+      const membersToRemove = await User.find({
+        _id: { $in: deletedMemberIds },
+        $or: [
+          { 'family_head.id': user._id },
+          { 'family_head.id': String(user._id) }
+        ]
+      }).lean().catch(() => []);
       await User.deleteMany({
         _id: { $in: deletedMemberIds },
         $or: [
@@ -1373,9 +1557,43 @@ const updateUser = async (req, res) => {
           { 'family_head.id': String(user._id) }
         ]
       });
+      if (membersToRemove.length > 0) {
+        await logDeleteActivity({
+          req,
+          module: 'Members',
+          recordId: membersToRemove.map(m => String(m._id)).join(', '),
+          recordName: membersToRemove.map(m => extractFullName(m) || m.member_id || '').filter(Boolean).join(', '),
+          description: `Removed ${membersToRemove.length} linked family member(s) under ${extractFullName(user) || user.member_id}`,
+          deletedData: { count: membersToRemove.length, members: membersToRemove.map(m => ({ _id: m._id, member_id: m.member_id, name: extractFullName(m), email: m.email, number: m.number, relation: m.relation })) }
+        });
+      }
     }
 
     if (Array.isArray(membersList) && membersList.length > 0) {
+      // Validate membersList emails against external users (allow sharing Head's email or emails within same family)
+      for (const m of membersList) {
+        if (!m.first_name || !m.first_name.trim()) continue;
+        const mEmail = m.email ? String(m.email).trim().toLowerCase() : '';
+        if (mEmail) {
+          const isCurrentHeadEmail = (emailLower && mEmail === emailLower) || (user.email && mEmail === user.email.toLowerCase().trim());
+          if (!isCurrentHeadEmail) {
+            const memberId = m._id || m.id;
+            const existingUsers = await User.find({
+              email: mEmail,
+              ...(memberId && mongoose.isValidObjectId(memberId) ? { _id: { $ne: memberId } } : {})
+            });
+            const conflictingUser = existingUsers.find(
+              otherUser => !areInSameFamily(user, otherUser, req.body.family_head_id)
+            );
+            if (conflictingUser) {
+              return res.status(400).json({
+                message: `Email ${mEmail} for member "${m.first_name}" is already registered with member "${conflictingUser.first_name} ${conflictingUser.last_name || ''}".`
+              });
+            }
+          }
+        }
+      }
+
       const latestUserWithId = await User.findOne({ member_id: /^\d+$/ })
         .sort({ createdAt: -1, _id: -1 })
         .select('member_id')
@@ -1482,6 +1700,16 @@ const updateUser = async (req, res) => {
       }
     }
 
+    const updatedName = extractFullName(user) || user.email || user.number || String(user._id);
+    await logUpdateActivity({
+      req,
+      module: 'Members',
+      recordId: user._id,
+      recordName: updatedName,
+      description: `Edited Member "${updatedName}"`,
+      changedFields: Object.keys(req.body || {})
+    });
+
     return apiResponse(res, 200, 'User updated  ', {
       id: user._id,
       first_name: user.first_name,
@@ -1521,7 +1749,7 @@ const updateUser = async (req, res) => {
 const deleteUser = async (req, res) => {
   try {
     const { id } = req.params;
-    const user = await User.findById(id);
+    const user = await findRawUserByAnyId(id);
     if (!user) {
       return apiResponse(res, 404, 'User not found');
     }
@@ -1532,7 +1760,7 @@ const deleteUser = async (req, res) => {
       deleteFileFromExternalService(userImage).catch(() => { });
     }
 
-    // 2. Cascade delete all family members under this head
+    // 2. Cascade delete all family members under this head (supports both ObjectId and String _id)
     const childConditions = [
       { 'family_head.id': user._id },
       { 'family_head.id': String(user._id) },
@@ -1543,10 +1771,10 @@ const deleteUser = async (req, res) => {
       childConditions.push({ parent_member_id: String(user.member_id) });
     }
 
-    const linkedMembers = await User.find({
+    const linkedMembers = await User.collection.find({
       _id: { $ne: user._id },
       $or: childConditions
-    });
+    }).toArray();
 
     for (const m of linkedMembers) {
       const img = m.image || m.profile_image || '';
@@ -1557,11 +1785,29 @@ const deleteUser = async (req, res) => {
 
     if (linkedMembers.length > 0) {
       const linkedIds = linkedMembers.map(m => m._id);
-      await User.deleteMany({ _id: { $in: linkedIds } });
+      await User.collection.deleteMany({ _id: { $in: linkedIds } });
     }
 
-    // 3. Delete the head user
-    await User.deleteOne({ _id: id });
+    // 3. Delete the head user using exact native _id type
+    await User.collection.deleteOne({ _id: user._id });
+
+    const linkedNames = linkedMembers.map(m => extractFullName(m) || m.member_id).filter(Boolean);
+    const headName = extractFullName(user) || user.email || user.number || String(user._id);
+    await logDeleteActivity({
+      req,
+      module: 'Members',
+      recordId: user._id,
+      recordName: headName,
+      description: linkedMembers.length > 0
+        ? `Deleted Member "${headName}" and ${linkedMembers.length} linked family member(s)`
+        : `Deleted Member "${headName}"`,
+      deletedData: {
+        ...user,
+        linked_deleted_count: linkedMembers.length,
+        linked_deleted_members: linkedNames
+      }
+    });
+
     return apiResponse(res, 200, 'User and all linked family members deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting user', { error: error.message });
@@ -1574,10 +1820,27 @@ const bulkUpdateUsers = async (req, res) => {
     if (!userIds || !Array.isArray(userIds)) {
       return apiResponse(res, 400, 'userIds array is required');
     }
-    await User.updateMany(
-      { _id: { $in: userIds } },
+    const expandedIds = [];
+    for (const rawId of userIds) {
+      if (rawId === null || rawId === undefined) continue;
+      const strId = String(rawId);
+      expandedIds.push(strId);
+      if (mongoose.isValidObjectId(strId)) {
+        expandedIds.push(new mongoose.Types.ObjectId(strId));
+      }
+    }
+    await User.collection.updateMany(
+      { _id: { $in: expandedIds } },
       { $set: { status: Number(status) } }
     );
+    await logUpdateActivity({
+      req,
+      module: 'Members',
+      recordId: userIds.map(String).join(', '),
+      recordName: `${userIds.length} member(s)`,
+      description: `Bulk updated status to ${Number(status) === 1 ? 'Active' : 'Inactive'} for ${userIds.length} member(s)`,
+      changedFields: ['status']
+    });
     return apiResponse(res, 200, 'Users updated successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error updating users', { error: error.message });
@@ -2139,8 +2402,24 @@ const downloadExportFile = async (req, res) => {
 const downloadDeathCard = async (req, res) => {
   try {
     const { id } = req.params;
-    const format = String(req.query.format || req.query.type || 'png').toLowerCase();
-    const isInline = String(req.query.inline || req.query.preview || 'false').toLowerCase() === 'true';
+    const getOverride = (field, aliases = []) => {
+      if (req.body) {
+        if (req.body[field] !== undefined && req.body[field] !== '') return req.body[field];
+        for (const a of aliases) {
+          if (req.body[a] !== undefined && req.body[a] !== '') return req.body[a];
+        }
+      }
+      if (req.query) {
+        if (req.query[field] !== undefined && req.query[field] !== '') return req.query[field];
+        for (const a of aliases) {
+          if (req.query[a] !== undefined && req.query[a] !== '') return req.query[a];
+        }
+      }
+      return undefined;
+    };
+
+    const format = String(getOverride('format', ['type']) || 'png').toLowerCase();
+    const isInline = String(getOverride('inline', ['preview']) || 'false').toLowerCase() === 'true';
 
     const orConditions = [{ member_id: id }];
     if (mongoose.isValidObjectId(id)) {
@@ -2159,40 +2438,58 @@ const downloadDeathCard = async (req, res) => {
       });
     }
 
-    // Resolve community name from query or config
-    let communityName = req.query.community_name || req.query.communityName || '';
+    // Resolve community name from query/body or default to Gujarati Jamat title
+    let communityName = getOverride('community_name', ['communityName']) || '';
     if (!communityName) {
       try {
         const Config = require('../models/configModel');
         const config = await Config.findOne().lean();
-        communityName = config?.name || config?.web_name || 'Shree Halai Memon Jamat';
+        communityName = config?.communityName || config?.name_gu || 'રાધનપુર મેમણ જમાત';
       } catch (_) {
-        communityName = 'Shree Halai Memon Jamat';
+        communityName = 'રાધનપુર મેમણ જમાત';
       }
     }
 
     const memberName = fullName(user) || `${user.first_name || ''} ${user.last_name || ''}`.trim() || 'Member';
     const isFemale = String(user.gender || '').toLowerCase() === 'female';
     const titlePrefix = isFemale ? 'Marhuma' : 'Marhum';
-    const safeName = memberName.replace(/[^a-zA-Z0-9_\-]/g, '_');
+
+    const overrideName = getOverride('name', ['memberName']);
+    const overrideDate = getOverride('date', ['formattedDate', 'death_date']);
+    const overrideVaar = getOverride('vaar');
+    const overrideAddress = getOverride('address');
+    const overrideVillage = getOverride('village');
+    const overrideJanazaTime = getOverride('janaza_time', ['janazaTime']);
+    const overrideJanazaPlace = getOverride('janaza_place', ['janazaPlace']);
+    const overrideKabrastan = getOverride('kabrastan');
+    const overrideNumber = getOverride('number', ['mobile', 'phone']);
+
+    const displayName = overrideName || memberName;
+    const safeName = displayName.replace(/[^a-zA-Z0-9_\-\u0A80-\u0AFF]/g, '_');
     const filename = `vafat_${titlePrefix}_${safeName}`;
 
-    // Render HTML string
+    // Render HTML string with exact overrides
     const htmlContent = await renderVafatCardHtml(user, {
       communityName,
       format,
-      isPdf: format === 'pdf'
+      isPdf: format === 'pdf',
+      name: overrideName,
+      formattedDate: overrideDate,
+      date: overrideDate,
+      vaar: overrideVaar,
+      address: overrideAddress,
+      village: overrideVillage,
+      janaza_time: overrideJanazaTime,
+      janaza_place: overrideJanazaPlace,
+      kabrastan: overrideKabrastan,
+      number: overrideNumber
     });
 
     const lockKey = `vafat_card_${id}_${format}`;
 
     if (format === 'pdf') {
       const pdfBuffer = await synchronizedGeneratePdf(lockKey, async () => {
-        return generatePdfFromHtml(htmlContent, {
-          filename,
-          format: 'A4',
-          orientation: 'portrait'
-        });
+        return generateVafatCardPdf(htmlContent, { filename });
       });
 
       res.setHeader('Content-Type', 'application/pdf');
@@ -2206,7 +2503,8 @@ const downloadDeathCard = async (req, res) => {
       const imageBuffer = await synchronizedGeneratePdf(lockKey, async () => {
         return generateImageFromHtml(htmlContent, {
           filename,
-          width: 560,
+          width: 720,
+          selector: '.card-frame',
           deviceScaleFactor: 2.5
         });
       });
@@ -2225,6 +2523,74 @@ const downloadDeathCard = async (req, res) => {
       message: 'Failed to generate vafat card',
       error: error.message
     });
+  }
+};
+
+// Render HTML string directly for browser preview & web/mobile clients
+const getDeathCardHtml = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const orConditions = [{ member_id: id }];
+    if (mongoose.isValidObjectId(id)) {
+      orConditions.unshift({ _id: id });
+    }
+
+    const user = await User.findOne({ $or: orConditions })
+      .populate('family_head', 'first_name middle_name last_name name')
+      .lean();
+
+    if (!user) {
+      return res.status(404).send('<h3 style="font-family:sans-serif;text-align:center;margin-top:40px;">Deceased member record not found</h3>');
+    }
+
+    const getOverride = (field, aliases = []) => {
+      if (req.body) {
+        if (req.body[field] !== undefined && req.body[field] !== '') return req.body[field];
+        for (const a of aliases) {
+          if (req.body[a] !== undefined && req.body[a] !== '') return req.body[a];
+        }
+      }
+      if (req.query) {
+        if (req.query[field] !== undefined && req.query[field] !== '') return req.query[field];
+        for (const a of aliases) {
+          if (req.query[a] !== undefined && req.query[a] !== '') return req.query[a];
+        }
+      }
+      return undefined;
+    };
+
+    let communityName = getOverride('community_name', ['communityName']) || '';
+    if (!communityName) {
+      try {
+        const Config = require('../models/configModel');
+        const config = await Config.findOne().lean();
+        communityName = config?.communityName || config?.name_gu || 'રાધનપુર મેમણ જમાત';
+      } catch (_) {
+        communityName = 'રાધનપુર મેમણ જમાત';
+      }
+    }
+
+    const htmlContent = await renderVafatCardHtml(user, {
+      communityName,
+      name: getOverride('name', ['memberName']),
+      formattedDate: getOverride('date', ['formattedDate', 'death_date']),
+      date: getOverride('date', ['formattedDate', 'death_date']),
+      vaar: getOverride('vaar'),
+      address: getOverride('address'),
+      village: getOverride('village'),
+      janaza_time: getOverride('janaza_time', ['janazaTime']),
+      janaza_place: getOverride('janaza_place', ['janazaPlace']),
+      kabrastan: getOverride('kabrastan'),
+      number: getOverride('number', ['mobile', 'phone'])
+    });
+
+    res.removeHeader('X-Frame-Options');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    return res.status(200).send(htmlContent);
+  } catch (error) {
+    console.error('Error generating vafat card HTML:', error);
+    return res.status(500).send(`<h3 style="font-family:sans-serif;color:red;text-align:center;">Failed to render card: ${error.message}</h3>`);
   }
 };
 
@@ -2251,8 +2617,24 @@ const getDeathCardLink = async (req, res) => {
     const isFemale = String(user.gender || '').toLowerCase() === 'female';
     const titlePrefix = isFemale ? 'Marhuma' : 'Marhum';
 
+    const reqFormat = String(req.query.format || req.query.type || 'png').toLowerCase();
     const pngUrl = buildDeathDownloadUrl(memberId, req, 'png');
     const pdfUrl = buildDeathDownloadUrl(memberId, req, 'pdf');
+    const downloadUrl = reqFormat === 'pdf' ? pdfUrl : pngUrl;
+
+    const Notification = require('../models/notificationModel');
+    const notif = await Notification.findOne({
+      type: 'death',
+      ref_id: String(user._id)
+    }).sort({ createdAt: -1 }).lean();
+
+    const targetType = notif?.target_type || user.death_notification_target_type || 'all';
+    let targetUserIds = [];
+    if (notif?.target_users && notif.target_users.length > 0) {
+      targetUserIds = notif.target_users;
+    } else if (user.death_notification_target_users && user.death_notification_target_users.length > 0) {
+      targetUserIds = user.death_notification_target_users;
+    }
 
     return res.status(200).json({
       status: 200,
@@ -2262,7 +2644,7 @@ const getDeathCardLink = async (req, res) => {
         member_id: user.member_id || '',
         name: memberName,
         title_prefix: titlePrefix,
-        download_url: pngUrl,
+        download_url: downloadUrl,
         png_url: pngUrl,
         pdf_url: pdfUrl,
         death_date: user.death_date || null,
@@ -2273,7 +2655,15 @@ const getDeathCardLink = async (req, res) => {
         islamic_date: user.islamic_date || '',
         vaar: user.vaar || '',
         address: user.address || '',
-        village: user.village || ''
+        village: user.village || '',
+        notification_info: {
+          sent: Boolean(notif || user.death_notification_last_sent),
+          sent_at: notif?.createdAt || user.death_notification_last_sent || null,
+          title: notif?.title || '',
+          body: notif?.body || '',
+          target_type: targetType,
+          target_user_ids: targetUserIds.map(String)
+        }
       }
     });
   } catch (error) {
@@ -2321,6 +2711,98 @@ const checkNumberAvailability = async (req, res) => {
   }
 };
 
+
+// Get List of Recipients for a Specific Death Notification
+const getDeathNotificationRecipients = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const orConditions = [{ member_id: id }];
+    if (mongoose.isValidObjectId(id)) {
+      orConditions.unshift({ _id: id });
+    }
+
+    const user = await User.findOne({ $or: orConditions }).lean();
+    if (!user) {
+      return apiResponse(res, 404, 'Deceased member not found');
+    }
+
+    const Notification = require('../models/notificationModel');
+    const notif = await Notification.findOne({
+      type: 'death',
+      ref_id: String(user._id)
+    }).sort({ createdAt: -1 }).lean();
+
+    const targetType = notif?.target_type || user.death_notification_target_type || 'all';
+    let targetUserIds = [];
+    if (notif?.target_users && notif.target_users.length > 0) {
+      targetUserIds = notif.target_users;
+    } else if (user.death_notification_target_users && user.death_notification_target_users.length > 0) {
+      targetUserIds = user.death_notification_target_users;
+    }
+
+    let recipients = [];
+    if (targetType === 'specific') {
+      if (targetUserIds.length > 0) {
+        recipients = await User.find(
+          { _id: { $in: targetUserIds } },
+          'first_name middle_name last_name name number phone village city profile_image image is_committee committee_role'
+        ).lean();
+      }
+    } else if (targetType === 'committee') {
+      recipients = await User.find(
+        {
+          _id: { $ne: user._id },
+          is_deceased: { $ne: true },
+          $or: [{ is_committee: true }, { committee_role: { $exists: true, $ne: '' } }]
+        },
+        'first_name middle_name last_name name number phone village city profile_image image is_committee committee_role'
+      ).lean();
+    } else {
+      recipients = await User.find(
+        {
+          _id: { $ne: user._id },
+          is_deceased: { $ne: true }
+        },
+        'first_name middle_name last_name name number phone village city profile_image image is_committee committee_role'
+      ).lean();
+    }
+
+    const formattedRecipients = recipients.map(u => ({
+      id: String(u._id),
+      _id: u._id,
+      name: [u.first_name, u.middle_name, u.last_name].filter(Boolean).join(' ') || u.name || 'Member',
+      first_name: u.first_name || '',
+      last_name: u.last_name || '',
+      number: u.number || u.phone || '',
+      village: u.village || u.city || '',
+      image: publicUrl(req, u.image || u.profile_image || ''),
+      role: u.committee_role || (u.is_committee ? 'Committee' : '')
+    }));
+
+    return apiResponse(res, 200, 'Death notification recipients retrieved successfully', {
+      member: {
+        id: String(user._id),
+        name: [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(' ') || user.name || 'Member',
+        death_date: user.death_date,
+        village: user.village
+      },
+      notification: {
+        sent: Boolean(notif || user.death_notification_last_sent),
+        sent_at: notif?.createdAt || user.death_notification_last_sent || null,
+        title: notif?.title || '',
+        body: notif?.body || '',
+        target_type: targetType,
+        target_user_ids: targetUserIds.map(String),
+        recipients_count: formattedRecipients.length,
+        recipients: formattedRecipients
+      }
+    });
+  } catch (err) {
+    console.error('getDeathNotificationRecipients error:', err);
+    return apiResponse(res, 500, err.message || 'Failed to get notification recipients');
+  }
+};
+
 module.exports = {
   register,
   // login,
@@ -2337,6 +2819,8 @@ module.exports = {
   exportUsers,
   downloadExportFile,
   downloadDeathCard,
-  getDeathCardLink
+  getDeathCardLink,
+  getDeathNotificationRecipients,
+  getDeathCardHtml
 };
 

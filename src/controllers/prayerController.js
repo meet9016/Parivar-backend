@@ -52,10 +52,36 @@ const updatePrayerTimes = async (req, res) => {
       pt.logo = req.body.prayerLogo;
     }
 
+    if (pt.notificationsEnabled !== undefined || pt.notifications_enabled !== undefined) {
+      const val = pt.notificationsEnabled !== undefined ? pt.notificationsEnabled : pt.notifications_enabled;
+      const isFalsyVal = (v) => v === false || v === 'false' || v === 0 || v === '0';
+      const isEnabled = !isFalsyVal(val);
+      pt.notificationsEnabled = isEnabled;
+      pt.notifications_enabled = isEnabled;
+    }
+
     config.prayerTimes = {
-      ...(config.prayerTimes || {}),
+      ...(config.prayerTimes ? (config.prayerTimes.toObject ? config.prayerTimes.toObject() : config.prayerTimes) : {}),
       ...pt
     };
+    if (pt.notificationsEnabled !== undefined) {
+      config.prayerTimes.notificationsEnabled = pt.notificationsEnabled;
+      config.prayerTimes.notifications_enabled = pt.notifications_enabled;
+    }
+        // Reset prayer alerts sent for today so modified times/offsets can trigger immediately
+    const kolkataFmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    });
+    const parts = kolkataFmt.formatToParts(new Date());
+    const partMap = {};
+    parts.forEach(p => { partMap[p.type] = p.value; });
+    const todayDateStr = `${partMap.year}-${partMap.month}-${partMap.day}`;
+
+    // Preserved prayerAlertsSent tracking to prevent duplicate same-day alerts
+
     config.markModified('prayerTimes');
 
     await config.save();

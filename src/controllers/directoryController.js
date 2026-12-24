@@ -77,7 +77,7 @@ const getFamilyMembers = async (req, res) => {
     const { member_id } = requestData(req);
 
     if (!member_id) {
-      return apiResponse(res, 401, 'Invalid member');
+      return apiResponse(res, 400, 'Invalid member');
     }
 
     const parent = await User.findOne({
@@ -88,12 +88,12 @@ const getFamilyMembers = async (req, res) => {
     }).select('-password').lean();
 
     if (!parent) {
-      return apiResponse(res, 401, 'Invalid member');
+      return apiResponse(res, 404, 'Invalid member');
     }
 
     const familyHeadId = parent.family_head?.id || parent._id;
     if (!familyHeadId) {
-      return apiResponse(res, 401, 'Family head not found');
+      return apiResponse(res, 404, 'Family head not found');
     }
 
     const { data: family, pagination } = await queryHelper(User, req.query, {
@@ -148,7 +148,7 @@ const getStateList = async (req, res) => {
     const { country_id } = requestData(req);
 
     if (!country_id) {
-      return apiResponse(res, 401, 'Country id is required');
+      return apiResponse(res, 400, 'Country id is required');
     }
 
     const { data, pagination } = await queryHelper(State, req.query, {
@@ -170,7 +170,7 @@ const getCityList = async (req, res) => {
     const { state_id } = requestData(req);
 
     if (!state_id) {
-      return apiResponse(res, 401, 'State id is required');
+      return apiResponse(res, 400, 'State id is required');
     }
 
     const { data, pagination } = await queryHelper(City, req.query, {

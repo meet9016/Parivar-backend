@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Role = require('../models/roleModel');
 const User = require('../models/userModels');
 const { ACTIONS, ALL_PERMISSION_KEYS, PERMISSION_MODULES, PERMISSIONS } = require('../config/permissions');
@@ -82,6 +83,13 @@ const saveRole = async (req, res) => {
       if (!role) {
         return apiResponse(res, 404, 'Role not found');
       }
+      await logUpdateActivity({
+        req,
+        module: 'Roles',
+        recordId: role._id,
+        recordName: role.name || role.roleName || '',
+        changedFields: Object.keys(req.body || {})
+      });
     } else {
       role = await Role.create(payload);
     }
@@ -115,6 +123,14 @@ const deleteRole = async (req, res) => {
     if (!deleted) {
       return apiResponse(res, 404, 'Role not found');
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Roles',
+      recordId: deleted._id,
+      recordName: deleted.name || deleted.roleName || '',
+      deletedData: deleted
+    });
 
     return apiResponse(res, 200, 'Role deleted successfully');
   } catch (error) {

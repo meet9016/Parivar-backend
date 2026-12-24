@@ -16,6 +16,36 @@ const createAndBroadcast = async ({
   target_users = [], 
   ...rest 
 }) => {
+  // Check Global Notification Master Switch (configured under Branding & Info)
+  try {
+    const Config = require('../models/configModel');
+    const cfg = await Config.findOne().lean();
+    const isFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+    if (cfg && (isFalsy(cfg.notificationsEnabled) || isFalsy(cfg.notifications_enabled))) {
+      console.log(`[createAndBroadcast] 🚫 All notifications suppressed because notificationsEnabled is OFF in Branding & Info (type: ${type}, title: "${title}")`);
+      return null;
+    }
+  } catch (cfgErr) {
+    console.warn('[createAndBroadcast] Warning checking global notifications status:', cfgErr.message);
+  }
+
+  // If this is a prayer timetable notification and notifications are turned OFF, suppress completely
+  if (type === 'prayer_reminder' && !rest.is_test) {
+    try {
+      const Config = require('../models/configModel');
+      const cfg = await Config.findOne().lean();
+      const pt = cfg?.prayerTimes;
+      const isFalsy = (v) => v === false || v === 'false' || v === 0 || v === '0';
+      const isOff = !pt || isFalsy(pt.notificationsEnabled) || isFalsy(pt.notifications_enabled) || isFalsy(pt.enabled);
+      if (isOff) {
+        console.log('[createAndBroadcast] 🚫 Prayer reminder notification suppressed because prayerTimes.notificationsEnabled is OFF');
+        return null;
+      }
+    } catch (checkErr) {
+      console.warn('[createAndBroadcast] Warning checking prayer notification status:', checkErr.message);
+    }
+  }
+
   // Normalize target_users
   let cleanTargetUserIds = [];
   if (Array.isArray(target_users)) {
@@ -33,6 +63,21 @@ const createAndBroadcast = async ({
     }
   }
 
+  // If target_type is committee and cleanTargetUserIds is empty, populate from User model
+  if (target_type === 'committee' && cleanTargetUserIds.length === 0) {
+    try {
+      const committeeDocs = await User.find({
+        $or: [
+          { is_committee: true },
+          { committee_role: { $exists: true, $ne: '' } }
+        ]
+      }, '_id').lean();
+      cleanTargetUserIds = committeeDocs.map(m => m._id);
+    } catch (committeeErr) {
+      console.warn('[Notification committee target query warning]:', committeeErr.message);
+    }
+  }
+
   const notifData = {
     title,
     body,
@@ -40,9 +85,17 @@ const createAndBroadcast = async ({
     type,
     ref_id,
     target_type: ['all', 'committee', 'specific'].includes(target_type) ? target_type : 'all',
-    target_users: target_type === 'specific' ? cleanTargetUserIds : [],
+    target_users: target_type === 'all' ? [] : cleanTargetUserIds,
     date: date ? new Date(date) : new Date(),
-    expires_at: rest.expires_at ? new Date(rest.expires_at) : null
+    expires_at: rest.expires_at ? new Date(rest.expires_at) : null,
+    key: rest.key || rest.push_key || '',
+    push_key: rest.push_key || rest.key || '',
+    prayer: rest.prayer || '',
+    prayer_name: rest.prayer_name || '',
+    prayer_type: rest.prayer_type || '',
+    prayer_time: rest.prayer_time || '',
+    lead_minutes: rest.lead_minutes !== undefined ? rest.lead_minutes : null,
+    ...rest
   };
 
   // Save notification record quickly
@@ -70,33 +123,53 @@ const createAndBroadcast = async ({
   };
 
   // Dispatch Socket.IO and FCM asynchronously in background (Non-blocking for fast API response)
+  const currentTenantStore = require('../utils/tenantContext').tenantContext.getStore();
   setImmediate(async () => {
-    try {
-      const io = socketManager.getIO();
-
-      if (notif.target_type === 'committee') {
-        const committeeMembers = await User.find({ is_committee: true }, '_id fcm_token').lean();
-        const userIds = committeeMembers.map(m => m._id);
-
-        userIds.forEach(uid => {
-          io.to(`user_${uid}`).emit('new_notification', payload);
-        });
-
-        sendNotificationToUsers(userIds, title, body, image, fcmExtra);
-
-      } else if (notif.target_type === 'specific' && cleanTargetUserIds.length > 0) {
-        cleanTargetUserIds.forEach(uid => {
-          io.to(`user_${uid}`).emit('new_notification', payload);
-        });
-
-        sendNotificationToUsers(cleanTargetUserIds, title, body, image, fcmExtra);
-
-      } else {
-        io.to('broadcast').emit('new_notification', payload);
-        sendNotificationToAll(title, body, image, fcmExtra);
+    const runDispatch = async () => {
+      // 1. Socket.IO Broadcast (isolated)
+      try {
+        const io = socketManager.getIO();
+        if (io) {
+          if (notif.target_type === 'committee') {
+            const recipientIds = cleanTargetUserIds.length > 0
+              ? cleanTargetUserIds
+              : (await User.find({ $or: [{ is_committee: true }, { committee_role: { $exists: true, $ne: '' } }] }, '_id').lean()).map(m => m._id);
+            recipientIds.forEach(uid => {
+              io.to(`user_${uid}`).emit('new_notification', payload);
+            });
+          } else if (notif.target_type === 'specific' && cleanTargetUserIds.length > 0) {
+            cleanTargetUserIds.forEach(uid => {
+              io.to(`user_${uid}`).emit('new_notification', payload);
+            });
+          } else {
+            io.to('broadcast').emit('new_notification', payload);
+          }
+        }
+      } catch (socketErr) {
+        console.warn('[Socket.IO Emit Warning]:', socketErr.message);
       }
-    } catch (err) {
-      console.error('[Async Notification Dispatch Error]:', err.message);
+
+      // 2. FCM Push Notification to Mobile Devices (isolated and awaited)
+      try {
+        if (notif.target_type === 'committee') {
+          const recipientIds = cleanTargetUserIds.length > 0
+            ? cleanTargetUserIds
+            : (await User.find({ $or: [{ is_committee: true }, { committee_role: { $exists: true, $ne: '' } }] }, '_id').lean()).map(m => m._id);
+          await sendNotificationToUsers(recipientIds, title, body, image, fcmExtra);
+        } else if (notif.target_type === 'specific' && cleanTargetUserIds.length > 0) {
+          await sendNotificationToUsers(cleanTargetUserIds, title, body, image, fcmExtra);
+        } else {
+          await sendNotificationToAll(title, body, image, fcmExtra);
+        }
+      } catch (fcmErr) {
+        console.error('[FCM Dispatch Error]:', fcmErr.message);
+      }
+    };
+
+    if (currentTenantStore) {
+      await require('../utils/tenantContext').tenantContext.run(currentTenantStore, runDispatch);
+    } else {
+      await runDispatch();
     }
   });
 
@@ -209,4 +282,3 @@ const getUnreadCount = async (req, res) => {
 };
 
 module.exports = { createAndBroadcast, getNotifications, markRead, markAllRead, getUnreadCount };
-

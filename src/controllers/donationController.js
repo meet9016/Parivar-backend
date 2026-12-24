@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const Donation = require('../models/donationModel');
 const { apiResponse } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
@@ -173,6 +174,13 @@ const updateDonation = async (req, res) => {
     if (status !== undefined) donation.status = Number(status);
 
     await donation.save();
+    await logUpdateActivity({
+      req,
+      module: 'Donations',
+      recordId: donation._id,
+      recordName: [donation.donator_name, donation.donate_amount ? `₹${donation.donate_amount}` : ''].filter(Boolean).join(' - '),
+      changedFields: Object.keys(req.body || {})
+    });
     return res.status(200).json({
       status: 200,
       message: 'Donation updated successfully',
@@ -204,6 +212,7 @@ const deleteDonation = async (req, res) => {
       orConditions.push({ _id: id });
     }
 
+    const existing = await Donation.findOne({ $or: orConditions }).lean().catch(() => null);
     const result = await Donation.deleteOne({
       $or: orConditions
     });
@@ -215,6 +224,14 @@ const deleteDonation = async (req, res) => {
         data: []
       });
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Donations',
+      recordId: existing?._id || id,
+      recordName: [existing?.donor_name || existing?.name, existing?.amount ? `₹${existing.amount}` : ''].filter(Boolean).join(' - '),
+      deletedData: existing
+    });
 
     return res.status(200).json({
       status: 200,
@@ -310,6 +327,15 @@ const adminSaveDonation = async (req, res) => {
 
     donation.set(updateFields);
     await donation.save();
+    if (existing) {
+      await logUpdateActivity({
+        req,
+        module: 'Donations',
+        recordId: donation._id,
+        recordName: [donation.donator_name, donation.donate_amount ? `₹${donation.donate_amount}` : ''].filter(Boolean).join(' - '),
+        changedFields: Object.keys(updateFields)
+      });
+    }
 
     return res.status(existing ? 200 : 201).json({
       status: existing ? 200 : 201,
@@ -342,6 +368,7 @@ const adminDeleteDonation = async (req, res) => {
       orConditions.push({ _id: id });
     }
 
+    const existing = await Donation.findOne({ $or: orConditions }).lean().catch(() => null);
     const result = await Donation.deleteOne({
       $or: orConditions
     });
@@ -353,6 +380,14 @@ const adminDeleteDonation = async (req, res) => {
         data: []
       });
     }
+
+    await logDeleteActivity({
+      req,
+      module: 'Donations',
+      recordId: existing?._id || id,
+      recordName: [existing?.donor_name || existing?.name, existing?.amount ? `₹${existing.amount}` : ''].filter(Boolean).join(' - '),
+      deletedData: existing
+    });
 
     return res.status(200).json({
       status: 200,

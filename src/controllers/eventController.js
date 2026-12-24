@@ -1,4 +1,5 @@
 const Event = require('../models/eventModel');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const { apiResponse, fullName, publicUrl } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
 const { createAndBroadcast } = require('./notificationController');
@@ -187,6 +188,9 @@ const addEvent = async (req, res) => {
 
     // Send push notification if requested
     if (req.body.send_notification !== 'false' && req.body.send_notification !== false) {
+      event.reminder_sent = true;
+      await event.save();
+
       const imageUrl = event.image ? publicUrl(req, event.image) : '';
       const eventDate = event.start_time || event.event_date || event.createdAt || '';
       const target_type = req.body.target_type || req.body.target_audience || 'all';
@@ -220,6 +224,13 @@ const updateEvent = async (req, res) => {
     }
     event.set(eventPayload(req, event));
     await event.save();
+    await logUpdateActivity({
+      req,
+      module: 'Events',
+      recordId: event._id,
+      recordName: event.title || event.name || '',
+      changedFields: Object.keys(req.body || {})
+    });
     return apiResponse(res, 200, 'Event saved successfully', formatEvent(req, event.toObject()));
   } catch (error) {
     return apiResponse(res, 400, error.message || 'Error saving event');
@@ -232,7 +243,15 @@ const deleteEvent = async (req, res) => {
     if (!event) {
       return apiResponse(res, 404, 'Event not found');
     }
+    const snapshot = event.toObject ? event.toObject() : event;
     await event.deleteOne();
+    await logDeleteActivity({
+      req,
+      module: 'Events',
+      recordId: event._id,
+      recordName: snapshot.title || snapshot.name || '',
+      deletedData: snapshot
+    });
     return apiResponse(res, 200, 'Event deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting event', { error: error.message });
@@ -266,6 +285,14 @@ const bulkUpdateEventStatus = async (req, res) => {
       { $or: [{ _id: { $in: objectIds } }, { id: { $in: stringIds } }] },
       { $set: { status: Number(status) } }
     );
+    await logUpdateActivity({
+      req,
+      module: 'Events',
+      recordId: stringIds.join(', '),
+      recordName: `${stringIds.length} event(s)`,
+      description: `Bulk updated status to ${Number(status) === 1 ? 'Active' : 'Inactive'} for ${stringIds.length} event(s)`,
+      changedFields: ['status']
+    });
     return apiResponse(res, 200, 'Events status updated successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error updating events', { error: error.message });
@@ -283,9 +310,17 @@ const bulkDeleteEvents = async (req, res) => {
     const objectIds = eventIds.filter(id => mongoose.isValidObjectId(id)).map(id => new mongoose.Types.ObjectId(String(id)));
     const stringIds = eventIds.map(id => String(id));
 
-    await Event.deleteMany(
-      { $or: [{ _id: { $in: objectIds } }, { id: { $in: stringIds } }] }
-    );
+    const filter = { $or: [{ _id: { $in: objectIds } }, { id: { $in: stringIds } }] };
+    const existingEvents = await Event.find(filter).select('_id title name start_time').lean().catch(() => []);
+    await Event.deleteMany(filter);
+    await logDeleteActivity({
+      req,
+      module: 'Events',
+      recordId: stringIds.join(', '),
+      recordName: `${existingEvents.length || stringIds.length} event(s)`,
+      description: `Bulk deleted ${existingEvents.length || stringIds.length} event(s)`,
+      deletedData: { count: existingEvents.length, events: existingEvents }
+    });
     return apiResponse(res, 200, 'Events deleted successfully');
   } catch (error) {
     return apiResponse(res, 500, 'Error deleting events', { error: error.message });

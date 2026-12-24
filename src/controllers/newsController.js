@@ -1,4 +1,5 @@
 const News = require('../models/newsModel');
+const { logDeleteActivity, logUpdateActivity } = require('../utils/activityLogger');
 const { apiResponse, fullName, publicUrl } = require('../utils/apiResponse');
 const queryHelper = require('../utils/queryHelper');
 const { createAndBroadcast } = require('./notificationController');
@@ -120,6 +121,9 @@ const addNews = async (req, res) => {
 
         // Send notification if requested
         if (req.body.send_notification !== 'false' && req.body.send_notification !== false) {
+            news.reminder_sent = true;
+            await news.save();
+
             const imageUrl = news.image ? publicUrl(req, news.image) : '';
             const newsDate = news.date || news.cdate || news.createdAt || '';
             const target_type = req.body.target_type || req.body.target_audience || 'all';
@@ -153,6 +157,13 @@ const updateNews = async (req, res) => {
 
         news.set(newsPayload(req, news));
         await news.save();
+        await logUpdateActivity({
+            req,
+            module: 'News',
+            recordId: news._id,
+            recordName: news.title || news.heading || '',
+            changedFields: Object.keys(req.body || {})
+        });
 
         return apiResponse(res, 200, 'News saved successfully', formatNews(req, news.toObject()));
     } catch (error) {
@@ -166,7 +177,15 @@ const deleteNews = async (req, res) => {
         if (!news) {
             return apiResponse(res, 404, 'News not found');
         }
+        const snapshot = news.toObject ? news.toObject() : news;
         await news.deleteOne();
+        await logDeleteActivity({
+            req,
+            module: 'News',
+            recordId: news._id,
+            recordName: snapshot.title || snapshot.heading || '',
+            deletedData: snapshot
+        });
         return apiResponse(res, 200, 'News deleted successfully');
     } catch (error) {
         return apiResponse(res, 500, 'Error deleting news', { error: error.message });
